@@ -866,6 +866,21 @@ impl<Data> From<ConnectionCore<Data>> for UnbufferedConnectionCommon<Data> {
 }
 
 impl<Data> UnbufferedConnectionCommon<Data> {
+    /// Derives key material from the negotiated session using the
+    /// TLS exporter (RFC 5705 and RFC 8446 section 7.5).
+    ///
+    /// Behaves like [`ConnectionCommon::export_keying_material`]: it fails
+    /// before the handshake completes and if `output.len()` is zero.
+    pub fn export_keying_material<T: AsMut<[u8]>>(
+        &self,
+        output: T,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<T, Error> {
+        self.core
+            .export_keying_material(output, label, context)
+    }
+
     /// Extract secrets, so they can be used when configuring kTLS, for example.
     /// Should be used with care as it exposes secret key material.
     pub fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {

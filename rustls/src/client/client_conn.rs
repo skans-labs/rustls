@@ -306,6 +306,16 @@ pub struct TicketRequest {
 }
 
 impl ClientConfig {
+    /// The configured ECH mode; `None` without the `ech` feature, which lets
+    /// the linker drop the ECH code.
+    pub(super) fn ech_mode(&self) -> Option<&EchMode> {
+        if cfg!(feature = "ech") {
+            self.ech_mode.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Create a builder for a client configuration with
     /// [the process-default `CryptoProvider`][CryptoProvider#using-the-per-process-default-cryptoprovider]
     /// and safe protocol version defaults.

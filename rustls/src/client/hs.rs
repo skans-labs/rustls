@@ -163,7 +163,7 @@ impl ClientHelloInput {
             None
         };
 
-        let ech_state = match self.config.ech_mode.as_ref() {
+        let ech_state = match self.config.ech_mode() {
             Some(EchMode::Enable(ech_config)) => {
                 Some(ech_config.state(self.server_name.clone(), &self.config)?)
             }
@@ -403,8 +403,7 @@ fn emit_client_hello_for_retry(
     };
 
     let ech_grease_ext = config
-        .ech_mode
-        .as_ref()
+        .ech_mode()
         .and_then(|mode| match mode {
             EchMode::Grease(cfg) => Some(cfg.grease_ext(
                 config.provider.secure_random,

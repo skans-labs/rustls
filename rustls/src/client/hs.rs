@@ -6,11 +6,11 @@ use core::ops::Deref;
 
 use pki_types::ServerName;
 
-#[cfg(feature = "tls12")]
-use super::tls12;
-use super::Tls12Resumption;
 #[cfg(any(feature = "client-resumption", test))]
 use super::ResolvesClientCert;
+use super::Tls12Resumption;
+#[cfg(feature = "tls12")]
+use super::tls12;
 use crate::SupportedCipherSuite;
 #[cfg(feature = "logging")]
 use crate::bs_debug;
@@ -321,7 +321,7 @@ fn emit_client_hello_for_retry(
         exts.cookie = Some(cookie.clone());
     }
 
-    if supported_versions.tls13 {
+    if cfg!(feature = "client-resumption") && supported_versions.tls13 {
         // We could support PSK_KE here too. Such connections don't
         // have forward secrecy, and are similar to TLS1.2 resumption.
         exts.preshared_key_modes = Some(PskKeyExchangeModes {
@@ -582,6 +582,10 @@ fn prepare_resumption<'a>(
     cx: &mut ClientContext<'_>,
     config: &ClientConfig,
 ) -> Option<persist::Retrieved<&'a persist::Tls13ClientSessionValue>> {
+    if !cfg!(feature = "client-resumption") {
+        return None;
+    }
+
     // Check whether we're resuming with a non-empty ticket.
     let resuming = match resuming {
         Some(resuming) if !resuming.ticket().is_empty() => resuming,

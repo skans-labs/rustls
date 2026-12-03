@@ -210,6 +210,7 @@ impl KernelConnection<ClientConnectionData> {
     ///   are sent as part of the handshake).
     /// - The provided payload is not a valid `new_session_ticket` payload or has
     ///   extra unparsed trailing data.
+    /// - The `client-resumption` feature is disabled.
     /// - An error occurs while the connection updates the session ticket store.
     ///
     /// [0]: https://datatracker.ietf.org/doc/html/rfc8446#section-4
@@ -250,16 +251,17 @@ pub(crate) trait KernelState: Send + Sync {
 }
 
 pub(crate) struct KernelContext<'a> {
-    // Without `client-resumption` received tickets are accepted and ignored,
-    // so these ticket-path inputs go unread.
+    // These inputs are only needed when storing received tickets.
     #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     pub(crate) peer_certificates: Option<&'a CertificateChain<'static>>,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     pub(crate) protocol: Protocol,
     #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     pub(crate) quic: &'a Quic,
 }
 
 impl KernelContext<'_> {
+    #[cfg(feature = "client-resumption")]
     pub(crate) fn is_quic(&self) -> bool {
         self.protocol == Protocol::Quic
     }

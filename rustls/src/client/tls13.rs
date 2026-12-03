@@ -8,9 +8,11 @@ use subtle::ConstantTimeEq;
 use super::client_conn::ClientConnectionData;
 use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
 use crate::check::inappropriate_handshake_message;
+#[cfg(feature = "client-resumption")]
+use crate::client::ClientSessionStore;
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
 use crate::client::ech::{self, EchState, EchStatus};
-use crate::client::{ClientConfig, ClientSessionStore, hs};
+use crate::client::{ClientConfig, hs};
 use crate::common_state::{
     CommonState, HandshakeFlightTls13, HandshakeKind, KxState, Protocol, Side, State,
 };
@@ -29,23 +31,24 @@ use crate::msgs::ccs::ChangeCipherSpecPayload;
 #[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
+#[cfg(any(feature = "compressed-cert", test))]
+use crate::msgs::handshake::CERTIFICATE_MAX_SIZE_LIMIT;
+#[cfg(any(feature = "client-resumption", test))]
+use crate::msgs::handshake::PresharedKeyBinder;
 use crate::msgs::handshake::{
     CertificatePayloadTls13, ClientExtensions, EchConfigPayload, HandshakeMessagePayload,
     HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13, PresharedKeyIdentity,
     PresharedKeyOffer, ServerExtensions, ServerHelloPayload,
 };
-#[cfg(any(feature = "client-resumption", test))]
-use crate::msgs::handshake::PresharedKeyBinder;
-#[cfg(any(feature = "compressed-cert", test))]
-use crate::msgs::handshake::CERTIFICATE_MAX_SIZE_LIMIT;
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist::{self, Retrieved};
 use crate::sign::{CertifiedKey, Signer};
 use crate::suites::PartiallyExtractedSecrets;
 use crate::sync::Arc;
+#[cfg(feature = "client-resumption")]
+use crate::tls13::key_schedule::KeyScheduleResumption;
 use crate::tls13::key_schedule::{
-    KeyScheduleEarly, KeyScheduleHandshake, KeySchedulePreHandshake, KeyScheduleResumption,
-    KeyScheduleTraffic,
+    KeyScheduleEarly, KeyScheduleHandshake, KeySchedulePreHandshake, KeyScheduleTraffic,
 };
 use crate::tls13::{
     Tls13CipherSuite, construct_client_verify_message, construct_server_verify_message,
@@ -945,8 +948,18 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             ));
         }
 
-        // Without `compressed-cert` the client never compresses its certificate,
-        // even when the server offers decompression.
+        if !cfg!(feature = "compressed-cert")
+            && certreq
+                .extensions
+                .certificate_compression_algorithms
+                .is_some()
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                Error::General("certificate compression is disabled".into()),
+            ));
+        }
+
         #[cfg(feature = "compressed-cert")]
         let compat_compressor = certreq
             .extensions
@@ -1387,6 +1400,7 @@ struct ExpectFinished {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
     randoms: ConnectionRandoms,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
@@ -1507,6 +1521,7 @@ impl State<ClientConnectionData> for ExpectFinished {
 
         /* We're now sure this server supports TLS1.3.  But if we run out of TLS1.3 tickets
          * when connecting to it again, we definitely don't want to attempt a TLS1.2 resumption. */
+        #[cfg(feature = "client-resumption")]
         st.config
             .resumption
             .store
@@ -1514,7 +1529,7 @@ impl State<ClientConnectionData> for ExpectFinished {
 
         /* Now move to our application traffic keys. */
         cx.common.check_aligned_handshake()?;
-        let (key_schedule, resumption) =
+        let (key_schedule, _resumption) =
             key_schedule_pre_finished.into_traffic(cx.common, st.transcript.current_hash());
 
         // Now that we've reached the end of the normal handshake we must enforce ECH acceptance by
@@ -1530,12 +1545,17 @@ impl State<ClientConnectionData> for ExpectFinished {
             .start_traffic(&mut cx.sendable_plaintext);
 
         let st = ExpectTraffic {
+            #[cfg(feature = "client-resumption")]
             config: st.config.clone(),
+            #[cfg(feature = "client-resumption")]
             session_storage: st.config.resumption.store.clone(),
+            #[cfg(feature = "client-resumption")]
             server_name: st.server_name,
+            #[cfg(feature = "client-resumption")]
             suite: st.suite,
             key_schedule,
-            resumption,
+            #[cfg(feature = "client-resumption")]
+            resumption: _resumption,
             _cert_verified: st.cert_verified,
             _sig_verified: st.sig_verified,
             _fin_verified: fin,
@@ -1556,17 +1576,16 @@ impl State<ClientConnectionData> for ExpectFinished {
 // In this state we can be sent tickets, key updates,
 // and application data.
 struct ExpectTraffic {
+    #[cfg(feature = "client-resumption")]
     config: Arc<ClientConfig>,
-    // Without `client-resumption` received tickets are ignored, so these are
-    // only used to build the ignored ticket value.
-    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
+    #[cfg(feature = "client-resumption")]
     session_storage: Arc<dyn ClientSessionStore>,
-    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
+    #[cfg(feature = "client-resumption")]
     server_name: ServerName<'static>,
-    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
+    #[cfg(feature = "client-resumption")]
     suite: &'static Tls13CipherSuite,
     key_schedule: KeyScheduleTraffic,
-    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
+    #[cfg(feature = "client-resumption")]
     resumption: KeyScheduleResumption,
     _cert_verified: verify::ServerCertVerified,
     _sig_verified: verify::HandshakeSignatureValid,
@@ -1574,24 +1593,16 @@ struct ExpectTraffic {
 }
 
 impl ExpectTraffic {
-    // Without `client-resumption` a received ticket is accepted and ignored:
-    // no response is sent for NewSessionTicket either way. The clock and QUIC
-    // shape checks stay, so the same failures still fail.
     #[cfg(not(feature = "client-resumption"))]
     fn handle_new_ticket_impl(
         &mut self,
-        cx: &mut KernelContext<'_>,
-        nst: &NewSessionTicketPayloadTls13,
+        _: &mut KernelContext<'_>,
+        _: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
-        self.config.current_time()?;
-        if cx.is_quic() {
-            if let Some(sz) = nst.extensions.max_early_data_size {
-                if sz != 0 && sz != 0xffff_ffff {
-                    return Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into());
-                }
-            }
-        }
-        Ok(())
+        Err(Error::InappropriateHandshakeMessage {
+            expect_types: Vec::new(),
+            got_type: HandshakeType::NewSessionTicket,
+        })
     }
 
     #[cfg(feature = "client-resumption")]
@@ -1646,16 +1657,31 @@ impl ExpectTraffic {
         cx: &mut ClientContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
-        let mut kcx = KernelContext {
-            peer_certificates: cx.common.peer_certificates.as_ref(),
-            protocol: cx.common.protocol,
-            quic: &cx.common.quic,
-        };
-        cx.common.tls13_tickets_received = cx
-            .common
-            .tls13_tickets_received
-            .saturating_add(1);
-        self.handle_new_ticket_impl(&mut kcx, nst)
+        #[cfg(feature = "client-resumption")]
+        {
+            let mut kcx = KernelContext {
+                peer_certificates: cx.common.peer_certificates.as_ref(),
+                protocol: cx.common.protocol,
+                quic: &cx.common.quic,
+            };
+            cx.common.tls13_tickets_received = cx
+                .common
+                .tls13_tickets_received
+                .saturating_add(1);
+            self.handle_new_ticket_impl(&mut kcx, nst)
+        }
+        #[cfg(not(feature = "client-resumption"))]
+        {
+            let _ = nst;
+            Err(Error::InappropriateHandshakeMessage {
+                expect_types: if cx.common.is_quic() {
+                    Vec::new()
+                } else {
+                    vec![HandshakeType::KeyUpdate]
+                },
+                got_type: HandshakeType::NewSessionTicket,
+            })
+        }
     }
 
     fn handle_key_update(

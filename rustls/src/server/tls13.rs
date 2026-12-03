@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-#[cfg(any(feature = "server-client-auth", test))]
+#[cfg(any(all(feature = "server-client-auth", feature = "compressed-cert"), test))]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -15,44 +15,48 @@ use crate::check::{inappropriate_handshake_message, inappropriate_message};
 use crate::common_state::{
     CommonState, HandshakeFlightTls13, HandshakeKind, Protocol, Side, State,
 };
+#[cfg(any(all(feature = "server-client-auth", feature = "compressed-cert"), test))]
+use crate::compress;
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
-use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 #[cfg(any(feature = "server-client-auth", test))]
 use crate::error::InvalidMessage;
+use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
-use crate::log::{debug, trace};
 #[cfg(any(feature = "server-resumption", test))]
 use crate::log::warn;
-#[cfg(any(feature = "server-client-auth", feature = "server-resumption", test))]
+use crate::log::{debug, trace};
+#[cfg(any(
+    all(feature = "server-client-auth", feature = "compressed-cert"),
+    feature = "server-resumption",
+    test
+))]
 use crate::msgs::codec::Codec;
-#[cfg(any(feature = "server-client-auth", test))]
+#[cfg(any(all(feature = "server-client-auth", feature = "compressed-cert"), test))]
 use crate::msgs::codec::Reader;
 use crate::msgs::enums::KeyUpdateRequest;
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::msgs::handshake::CertificateChain;
+#[cfg(any(all(feature = "server-client-auth", feature = "compressed-cert"), test))]
+use crate::msgs::handshake::{CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13};
 use crate::msgs::handshake::{
     HandshakeMessagePayload, HandshakePayload, NewSessionTicketPayloadTls13,
 };
-#[cfg(any(feature = "server-client-auth", test))]
-use crate::msgs::handshake::{
-    CERTIFICATE_MAX_SIZE_LIMIT, CertificateChain, CertificatePayloadTls13,
-};
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
+#[cfg(any(feature = "server-resumption", test))]
+use crate::rand;
 use crate::server::ServerConfig;
 use crate::suites::PartiallyExtractedSecrets;
 use crate::sync::Arc;
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::tls13::construct_client_verify_message;
 use crate::tls13::key_schedule::{
     KeyScheduleResumption, KeyScheduleTraffic, KeyScheduleTrafficWithClientFinishedPending,
 };
 use crate::tls13::{Tls13CipherSuite, construct_server_verify_message};
-#[cfg(any(feature = "server-client-auth", test))]
-use crate::tls13::construct_client_verify_message;
 use crate::{ConnectionTrafficSecrets, verify};
-#[cfg(any(feature = "server-resumption", test))]
-use crate::rand;
-#[cfg(any(feature = "server-client-auth", test))]
-use crate::compress;
 
 mod client_hello {
     use super::*;
@@ -64,13 +68,13 @@ mod client_hello {
     use crate::msgs::base::PayloadU8;
     use crate::msgs::ccs::ChangeCipherSpecPayload;
     use crate::msgs::enums::{Compression, NamedGroup};
-    use crate::msgs::handshake::{
-        CertificatePayloadTls13, ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions,
-        KeyShareEntry, Random, ServerExtensions, ServerExtensionsInput, ServerHelloPayload,
-        SessionId,
-    };
     #[cfg(any(feature = "server-resumption", test))]
     use crate::msgs::handshake::ServerTicketRequestHint;
+    use crate::msgs::handshake::{
+        CertificatePayloadTls13, ClientHelloPayload, HelloRetryRequest,
+        HelloRetryRequestExtensions, KeyShareEntry, Random, ServerExtensions,
+        ServerExtensionsInput, ServerHelloPayload, SessionId,
+    };
     #[cfg(any(feature = "server-client-auth", test))]
     use crate::msgs::handshake::{CertificateRequestExtensions, CertificateRequestPayloadTls13};
     use crate::server::common::ActiveCertifiedKey;
@@ -201,6 +205,17 @@ mod client_hello {
                 ));
             }
 
+            if !cfg!(feature = "compressed-cert")
+                && client_hello
+                    .certificate_compression_algorithms
+                    .is_some()
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::UnsupportedExtension,
+                    Error::General("certificate compression is disabled".into()),
+                ));
+            }
+
             // Without `compressed-cert` the server never compresses its
             // certificate, even when the client offers decompression.
             #[cfg(feature = "compressed-cert")]
@@ -217,6 +232,21 @@ mod client_hello {
                         .cloned());
             #[cfg(not(feature = "compressed-cert"))]
             let cert_compressor: Option<&'static dyn CertCompressor> = None;
+
+            #[cfg(not(feature = "server-resumption"))]
+            if client_hello
+                .preshared_key_offer
+                .is_some()
+                || client_hello
+                    .preshared_key_modes
+                    .is_some()
+                || client_hello.ticket_request.is_some()
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::UnsupportedExtension,
+                    Error::General("TLS 1.3 server resumption is disabled".into()),
+                ));
+            }
 
             let early_data_requested = client_hello
                 .early_data_request
@@ -302,56 +332,53 @@ mod client_hello {
                 };
             };
 
-            let mut chosen_psk_index = None;
-            let mut resumedata: Option<persist::ServerSessionValue> = None;
+            #[cfg(not(feature = "server-resumption"))]
+            let (chosen_psk_index, resumedata): (
+                _,
+                Option<persist::ServerSessionValue>,
+            ) = (None, None);
 
-            if let Some(psk_offer) = &client_hello.preshared_key_offer {
-                // "A client MUST provide a "psk_key_exchange_modes" extension if it
-                //  offers a "pre_shared_key" extension. If clients offer
-                //  "pre_shared_key" without a "psk_key_exchange_modes" extension,
-                //  servers MUST abort the handshake." - RFC8446 4.2.9
-                if client_hello
-                    .preshared_key_modes
-                    .is_none()
-                {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::MissingExtension,
-                        PeerMisbehaved::MissingPskModesExtension,
-                    ));
-                }
+            #[cfg(feature = "server-resumption")]
+            let (chosen_psk_index, resumedata) = {
+                let mut chosen_psk_index = None;
+                let mut resumedata = None;
 
-                if psk_offer.binders.is_empty() {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::DecodeError,
-                        PeerMisbehaved::MissingBinderInPskExtension,
-                    ));
-                }
-
-                if psk_offer.binders.len() != psk_offer.identities.len() {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::IllegalParameter,
-                        PeerMisbehaved::PskExtensionWithMismatchedIdsAndBinders,
-                    ));
-                }
-
-                let _now = self.config.current_time()?;
-
-                for (i, psk_id) in psk_offer.identities.iter().enumerate() {
-                    // Without `server-resumption` every offered PSK is ignored
-                    // (after the shape checks above) and the handshake continues
-                    // without resumption, exactly as when no ticket decrypts.
-                    #[cfg(not(feature = "server-resumption"))]
+                if let Some(psk_offer) = &client_hello.preshared_key_offer {
+                    // "A client MUST provide a "psk_key_exchange_modes" extension if it
+                    //  offers a "pre_shared_key" extension. If clients offer
+                    //  "pre_shared_key" without a "psk_key_exchange_modes" extension,
+                    //  servers MUST abort the handshake." - RFC8446 4.2.9
+                    if client_hello
+                        .preshared_key_modes
+                        .is_none()
                     {
-                        let _ = (i, psk_id);
-                        continue;
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::MissingExtension,
+                            PeerMisbehaved::MissingPskModesExtension,
+                        ));
                     }
 
-                    #[cfg(feature = "server-resumption")]
-                    {
+                    if psk_offer.binders.is_empty() {
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::DecodeError,
+                            PeerMisbehaved::MissingBinderInPskExtension,
+                        ));
+                    }
+
+                    if psk_offer.binders.len() != psk_offer.identities.len() {
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::IllegalParameter,
+                            PeerMisbehaved::PskExtensionWithMismatchedIdsAndBinders,
+                        ));
+                    }
+
+                    let now = self.config.current_time()?;
+
+                    for (i, psk_id) in psk_offer.identities.iter().enumerate() {
                         let maybe_resume_data = self
                             .attempt_tls13_ticket_decryption(&psk_id.identity.0)
                             .map(|resumedata| {
-                                resumedata.set_freshness(psk_id.obfuscated_ticket_age, _now)
+                                resumedata.set_freshness(psk_id.obfuscated_ticket_age, now)
                             })
                             .filter(|resumedata| {
                                 hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
@@ -378,36 +405,37 @@ mod client_hello {
                         break;
                     }
                 }
-            }
 
-            if !client_hello
-                .preshared_key_modes
-                .as_ref()
-                .map(|offer| offer.psk_dhe)
-                .unwrap_or_default()
-            {
-                debug!("Client unwilling to resume, PSK_DHE_KE not offered");
-                self.send_tickets = 0;
-                chosen_psk_index = None;
-                resumedata = None;
-            } else {
-                // RFC 9149: if the client sent a ticket_request extension and the
-                // server has configured a max, honor the client's request.
-                self.send_tickets = if self.config.max_tls13_tickets > 0 {
-                    if let Some(req) = &client_hello.ticket_request {
-                        let requested = usize::from(if resumedata.is_some() {
-                            req.resumption_count
+                if !client_hello
+                    .preshared_key_modes
+                    .as_ref()
+                    .map(|offer| offer.psk_dhe)
+                    .unwrap_or_default()
+                {
+                    debug!("Client unwilling to resume, PSK_DHE_KE not offered");
+                    self.send_tickets = 0;
+                    chosen_psk_index = None;
+                    resumedata = None;
+                } else {
+                    // RFC 9149: if the client sent a ticket_request extension and the
+                    // server has configured a max, honor the client's request.
+                    self.send_tickets = if self.config.max_tls13_tickets > 0 {
+                        if let Some(req) = &client_hello.ticket_request {
+                            let requested = usize::from(if resumedata.is_some() {
+                                req.resumption_count
+                            } else {
+                                req.new_session_count
+                            });
+                            Ord::min(requested, self.config.max_tls13_tickets)
                         } else {
-                            req.new_session_count
-                        });
-                        Ord::min(requested, self.config.max_tls13_tickets)
+                            self.config.send_tls13_tickets
+                        }
                     } else {
                         self.config.send_tls13_tickets
-                    }
-                } else {
-                    self.config.send_tls13_tickets
-                };
-            }
+                    };
+                }
+                (chosen_psk_index, resumedata)
+            };
 
             if let Some(resume) = &resumedata {
                 cx.data.received_resumption_data = Some(resume.application_data.0.clone());
@@ -541,28 +569,28 @@ mod client_hello {
                 }
                 #[cfg(feature = "server-client-auth")]
                 {
-                    if self
+                    #[cfg(feature = "compressed-cert")]
+                    if !self
                         .config
                         .cert_decompressors
                         .is_empty()
                     {
-                        Ok(Box::new(ExpectCertificate {
+                        return Ok(Box::new(ExpectCertificateOrCompressedCertificate {
                             config: self.config,
                             transcript: self.transcript,
                             suite: self.suite,
                             key_schedule: key_schedule_traffic,
                             send_tickets: self.send_tickets,
-                            message_already_in_transcript: false,
-                        }))
-                    } else {
-                        Ok(Box::new(ExpectCertificateOrCompressedCertificate {
-                            config: self.config,
-                            transcript: self.transcript,
-                            suite: self.suite,
-                            key_schedule: key_schedule_traffic,
-                            send_tickets: self.send_tickets,
-                        }))
+                        }));
                     }
+                    Ok(Box::new(ExpectCertificate {
+                        config: self.config,
+                        transcript: self.transcript,
+                        suite: self.suite,
+                        key_schedule: key_schedule_traffic,
+                        send_tickets: self.send_tickets,
+                        message_already_in_transcript: false,
+                    }))
                 }
             } else if doing_early_data == EarlyDataDecision::Accepted && !cx.common.is_quic() {
                 // Not used for QUIC: RFC 9001 §8.3: Clients MUST NOT send the EndOfEarlyData
@@ -847,6 +875,7 @@ mod client_hello {
                         .supported_verify_schemes(),
                 ),
                 certificate_compression_algorithms: match config.cert_decompressors.as_slice() {
+                    _ if !cfg!(feature = "compressed-cert") => None,
                     &[] => None,
                     decomps => Some(
                         decomps
@@ -998,7 +1027,7 @@ impl State<ServerConnectionData> for ExpectAndSkipRejectedEarlyData {
     }
 }
 
-#[cfg(feature = "server-client-auth")]
+#[cfg(all(feature = "server-client-auth", feature = "compressed-cert"))]
 struct ExpectCertificateOrCompressedCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -1007,7 +1036,7 @@ struct ExpectCertificateOrCompressedCertificate {
     send_tickets: usize,
 }
 
-#[cfg(feature = "server-client-auth")]
+#[cfg(all(feature = "server-client-auth", feature = "compressed-cert"))]
 impl State<ServerConnectionData> for ExpectCertificateOrCompressedCertificate {
     fn handle<'m>(
         self: Box<Self>,
@@ -1059,7 +1088,7 @@ impl State<ServerConnectionData> for ExpectCertificateOrCompressedCertificate {
     }
 }
 
-#[cfg(feature = "server-client-auth")]
+#[cfg(all(feature = "server-client-auth", feature = "compressed-cert"))]
 struct ExpectCompressedCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -1068,7 +1097,7 @@ struct ExpectCompressedCertificate {
     send_tickets: usize,
 }
 
-#[cfg(feature = "server-client-auth")]
+#[cfg(all(feature = "server-client-auth", feature = "compressed-cert"))]
 impl State<ServerConnectionData> for ExpectCompressedCertificate {
     fn handle<'m>(
         mut self: Box<Self>,

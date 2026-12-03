@@ -205,17 +205,6 @@ mod client_hello {
                 ));
             }
 
-            if !cfg!(feature = "compressed-cert")
-                && client_hello
-                    .certificate_compression_algorithms
-                    .is_some()
-            {
-                return Err(cx.common.send_fatal_alert(
-                    AlertDescription::UnsupportedExtension,
-                    Error::General("certificate compression is disabled".into()),
-                ));
-            }
-
             // Without `compressed-cert` the server never compresses its
             // certificate, even when the client offers decompression.
             #[cfg(feature = "compressed-cert")]
@@ -232,21 +221,6 @@ mod client_hello {
                         .cloned());
             #[cfg(not(feature = "compressed-cert"))]
             let cert_compressor: Option<&'static dyn CertCompressor> = None;
-
-            #[cfg(not(feature = "server-resumption"))]
-            if client_hello
-                .preshared_key_offer
-                .is_some()
-                || client_hello
-                    .preshared_key_modes
-                    .is_some()
-                || client_hello.ticket_request.is_some()
-            {
-                return Err(cx.common.send_fatal_alert(
-                    AlertDescription::UnsupportedExtension,
-                    Error::General("TLS 1.3 server resumption is disabled".into()),
-                ));
-            }
 
             let early_data_requested = client_hello
                 .early_data_request
@@ -332,6 +306,36 @@ mod client_hello {
                 };
             };
 
+            if let Some(psk_offer) = &client_hello.preshared_key_offer {
+                // "A client MUST provide a "psk_key_exchange_modes" extension if it
+                //  offers a "pre_shared_key" extension. If clients offer
+                //  "pre_shared_key" without a "psk_key_exchange_modes" extension,
+                //  servers MUST abort the handshake." - RFC8446 4.2.9
+                if client_hello
+                    .preshared_key_modes
+                    .is_none()
+                {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::MissingExtension,
+                        PeerMisbehaved::MissingPskModesExtension,
+                    ));
+                }
+
+                if psk_offer.binders.is_empty() {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::DecodeError,
+                        PeerMisbehaved::MissingBinderInPskExtension,
+                    ));
+                }
+
+                if psk_offer.binders.len() != psk_offer.identities.len() {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::PskExtensionWithMismatchedIdsAndBinders,
+                    ));
+                }
+            }
+
             #[cfg(not(feature = "server-resumption"))]
             let (chosen_psk_index, resumedata): (
                 _,
@@ -344,49 +348,23 @@ mod client_hello {
                 let mut resumedata = None;
 
                 if let Some(psk_offer) = &client_hello.preshared_key_offer {
-                    // "A client MUST provide a "psk_key_exchange_modes" extension if it
-                    //  offers a "pre_shared_key" extension. If clients offer
-                    //  "pre_shared_key" without a "psk_key_exchange_modes" extension,
-                    //  servers MUST abort the handshake." - RFC8446 4.2.9
-                    if client_hello
-                        .preshared_key_modes
-                        .is_none()
-                    {
-                        return Err(cx.common.send_fatal_alert(
-                            AlertDescription::MissingExtension,
-                            PeerMisbehaved::MissingPskModesExtension,
-                        ));
-                    }
-
-                    if psk_offer.binders.is_empty() {
-                        return Err(cx.common.send_fatal_alert(
-                            AlertDescription::DecodeError,
-                            PeerMisbehaved::MissingBinderInPskExtension,
-                        ));
-                    }
-
-                    if psk_offer.binders.len() != psk_offer.identities.len() {
-                        return Err(cx.common.send_fatal_alert(
-                            AlertDescription::IllegalParameter,
-                            PeerMisbehaved::PskExtensionWithMismatchedIdsAndBinders,
-                        ));
-                    }
-
-                    let now = self.config.current_time()?;
-
                     for (i, psk_id) in psk_offer.identities.iter().enumerate() {
-                        let maybe_resume_data = self
+                        let resume = self
                             .attempt_tls13_ticket_decryption(&psk_id.identity.0)
-                            .map(|resumedata| {
-                                resumedata.set_freshness(psk_id.obfuscated_ticket_age, now)
-                            })
                             .filter(|resumedata| {
                                 hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
                             });
 
-                        let Some(resume) = maybe_resume_data else {
+                        let Some(resume) = resume else {
                             continue;
                         };
+
+                        // A server without a usable ticket can complete a full handshake
+                        // without a clock.
+                        let resume = resume.set_freshness(
+                            psk_id.obfuscated_ticket_age,
+                            self.config.current_time()?,
+                        );
 
                         if !self.check_binder(
                             self.suite,

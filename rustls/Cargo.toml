@@ -21,22 +21,21 @@ aws-lc-rs = ["aws_lc_rs"] # Alias because Cargo features commonly use `-`
 aws_lc_rs = ["dep:aws-lc-rs", "webpki/aws-lc-rs", "aws-lc-rs/aws-lc-sys", "aws-lc-rs/prebuilt-nasm"]
 brotli = ["dep:brotli", "dep:brotli-decompressor", "std"]
 # Compressed certificates (RFC 8879). Off: neither side offers compression, sent
-# certificates are never compressed. Compression extensions in TLS 1.3 are
-# rejected with `unsupported_extension`; CompressedCertificate messages are
-# rejected with `unexpected_message`.
+# certificates are never compressed. Peer compression offers are ignored and
+# unsolicited CompressedCertificate messages are rejected with
+# `unexpected_message`.
 compressed-cert = []
 # Server-side receipt of client certificates (RFC 8446 section 4.3.2). Off: the
 # server rejects configurations that request client authentication and treats
 # unsolicited client certificates as unexpected messages.
 server-client-auth = []
 # Server-side TLS 1.3 session resumption with tickets (RFC 8446 section 4.6.1).
-# Off: PSK offers, PSK modes, and ticket requests cause `unsupported_extension`
-# in TLS 1.3, and no tickets are sent. TLS 1.2 server resumption is unaffected.
+# Off: TLS 1.3 handshakes do not resume and no tickets are sent. TLS 1.2
+# server resumption is unaffected.
 server-resumption = []
 # Client-side session resumption (RFC 8446 section 4.6.1 tickets, RFC 5077
 # tickets and session IDs). Off: the client does not offer resumption and
-# rejects NewSessionTicket with `unexpected_message`. Key exchange hints
-# are still cached.
+# discards TLS 1.3 NewSessionTicket messages. Key exchange hints are still cached.
 client-resumption = []
 custom-provider = []
 # Client Encrypted Client Hello. Off: a configured ECH mode is never offered and its code is not linked.

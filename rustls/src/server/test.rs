@@ -72,64 +72,91 @@ mod tests {
         ActiveKeyExchange, CryptoProvider, KeyExchangeAlgorithm, SupportedKxGroup,
     };
     use crate::enums::CertificateType;
+    #[cfg(feature = "server-resumption")]
     use crate::msgs::codec::{Codec, Reader};
-    use crate::msgs::handshake::{
-        PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer, PskKeyExchangeModes,
-    };
+    #[cfg(feature = "server-resumption")]
+    use crate::msgs::handshake::PresharedKeyBinder;
+    use crate::msgs::handshake::{PresharedKeyIdentity, PresharedKeyOffer, PskKeyExchangeModes};
+    #[cfg(feature = "server-resumption")]
     use crate::msgs::message::HEADER_SIZE;
+    #[cfg(feature = "server-resumption")]
     use crate::msgs::persist;
     use crate::pki_types::pem::PemObject;
     use crate::pki_types::{CertificateDer, PrivateKeyDer};
-    use crate::server::{AlwaysResolvesServerRawPublicKeys, ServerConfig, ServerConnection};
+    use crate::server::{
+        AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage, ServerConfig, ServerConnection,
+    };
     use crate::sign::CertifiedKey;
     use crate::sync::Arc;
+    #[cfg(feature = "server-resumption")]
     use crate::tls13::key_schedule::KeyScheduleEarly;
     use crate::{
         CipherSuiteCommon, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, version,
     };
 
-    #[cfg(any(not(feature = "compressed-cert"), not(feature = "server-resumption")))]
     #[test]
-    fn trimmed_server_alerts_on_disabled_client_hello_extensions() {
-        let provider = super::provider::default_provider();
-        let config = Arc::new(
-            ServerConfig::builder_with_provider(provider.into())
-                .with_protocol_versions(&[&version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(server_cert(), server_key())
-                .unwrap(),
-        );
-        let mut hellos = Vec::new();
-        #[cfg(not(feature = "compressed-cert"))]
-        {
-            let mut hello = minimal_client_hello();
-            hello.extensions.certificate_compression_algorithms =
-                Some(vec![crate::CertificateCompressionAlgorithm::Brotli]);
-            hellos.push(hello);
+    fn server_without_resumption_or_compression_accepts_client_hello_offers() {
+        use crate::HandshakeKind;
+        use crate::pki_types::UnixTime;
+        use crate::time_provider::TimeProvider;
+
+        #[derive(Debug)]
+        struct NoWallClock;
+
+        impl TimeProvider for NoWallClock {
+            fn current_time(&self) -> Option<UnixTime> {
+                None
+            }
         }
-        #[cfg(not(feature = "server-resumption"))]
-        {
-            let mut hello = minimal_client_hello();
-            hello.extensions.ticket_request = Some(crate::msgs::handshake::ClientTicketRequest {
+
+        let provider = super::provider::default_provider();
+        let mut config = ServerConfig::builder_with_details(provider.into(), Arc::new(NoWallClock))
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(server_cert(), server_key())
+            .unwrap();
+        config.cert_compressors.clear();
+        config.cert_decompressors.clear();
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        let config = Arc::new(config);
+
+        let mut compression = minimal_client_hello();
+        compression
+            .extensions
+            .certificate_compression_algorithms =
+            Some(vec![crate::CertificateCompressionAlgorithm::Brotli]);
+
+        let mut ticket_request = minimal_client_hello();
+        ticket_request.extensions.ticket_request =
+            Some(crate::msgs::handshake::ClientTicketRequest {
                 new_session_count: 1,
                 resumption_count: 1,
             });
-            hellos.push(hello);
 
-            let mut hello = minimal_client_hello();
-            hello.extensions.preshared_key_modes = Some(PskKeyExchangeModes {
-                psk: false,
-                psk_dhe: true,
-            });
-            hellos.push(hello.clone());
-            hello.extensions.preshared_key_offer = Some(PresharedKeyOffer::new(
-                PresharedKeyIdentity::new(vec![0; 16], 0),
-                vec![0; 32],
-            ));
-            hellos.push(hello);
-        }
-        for hello in hellos {
+        let mut psk_modes = minimal_client_hello();
+        psk_modes.extensions.preshared_key_modes = Some(PskKeyExchangeModes {
+            psk: false,
+            psk_dhe: true,
+        });
+
+        let mut psk_offer = psk_modes.clone();
+        psk_offer.extensions.preshared_key_offer = Some(PresharedKeyOffer::new(
+            PresharedKeyIdentity::new(vec![0; 16], 0),
+            vec![0; 32],
+        ));
+
+        let mut early_data = psk_offer.clone();
+        early_data.extensions.early_data_request = Some(());
+
+        for hello in [
+            compression,
+            ticket_request,
+            psk_modes,
+            psk_offer,
+            early_data,
+        ] {
             let message = Message {
                 version: ProtocolVersion::TLSv1_2,
                 payload: MessagePayload::handshake(HandshakeMessagePayload(
@@ -140,37 +167,27 @@ mod tests {
             server
                 .read_tls(&mut message.into_wire_bytes().as_slice())
                 .unwrap();
-            assert!(server.process_new_packets().is_err());
-            let mut alert = Vec::new();
-            server.write_tls(&mut alert).unwrap();
-            assert_eq!(
-                alert,
-                [
-                    21,
-                    3,
-                    3,
-                    0,
-                    2,
-                    2,
-                    u8::from(crate::AlertDescription::UnsupportedExtension),
-                ]
-            );
+            server.process_new_packets().unwrap();
+            assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
         }
     }
 
     #[cfg(not(feature = "client-resumption"))]
     #[test]
-    fn trimmed_client_alerts_on_a_tls13_session_ticket() {
+    fn trimmed_client_discards_tls13_session_tickets() {
         use crate::msgs::handshake::NewSessionTicketPayloadTls13;
-        use crate::{AlertDescription, ClientConfig, ClientConnection, HandshakeType, RootCertStore};
+        use std::io::{Read, Write};
+
+        use crate::{ClientConfig, ClientConnection, RootCertStore};
 
         let provider = Arc::new(super::provider::default_provider());
-        let config = ServerConfig::builder_with_provider(provider.clone())
+        let mut config = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(server_cert(), server_key())
             .unwrap();
+        config.send_tls13_tickets = 0;
         let mut server = ServerConnection::new(config.into()).unwrap();
         let mut roots = RootCertStore::empty();
         roots
@@ -190,42 +207,69 @@ mod tests {
         while server.is_handshaking() || client.is_handshaking() {
             records.clear();
             client.write_tls(&mut records).unwrap();
-            server.read_tls(&mut records.as_slice()).unwrap();
+            server
+                .read_tls(&mut records.as_slice())
+                .unwrap();
             server.process_new_packets().unwrap();
             records.clear();
             server.write_tls(&mut records).unwrap();
-            client.read_tls(&mut records.as_slice()).unwrap();
+            client
+                .read_tls(&mut records.as_slice())
+                .unwrap();
             client.process_new_packets().unwrap();
         }
 
-        server.send_msg(
-            Message {
-                version: ProtocolVersion::TLSv1_3,
-                payload: MessagePayload::handshake(HandshakeMessagePayload(
-                    HandshakePayload::NewSessionTicketTls13(NewSessionTicketPayloadTls13::new(
-                        60, 0, vec![1], vec![2],
+        for nonce in [1, 2] {
+            server.send_msg(
+                Message {
+                    version: ProtocolVersion::TLSv1_3,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::NewSessionTicketTls13(NewSessionTicketPayloadTls13::new(
+                            60,
+                            0,
+                            vec![nonce],
+                            vec![2],
+                        )),
                     )),
-                )),
-            },
-            true,
-        );
+                },
+                true,
+            );
+        }
+        server
+            .writer()
+            .write_all(b"server data")
+            .unwrap();
         records.clear();
         server.write_tls(&mut records).unwrap();
-        client.read_tls(&mut records.as_slice()).unwrap();
-        assert_eq!(
-            client.process_new_packets().unwrap_err(),
-            Error::InappropriateHandshakeMessage {
-                expect_types: vec![HandshakeType::KeyUpdate],
-                got_type: HandshakeType::NewSessionTicket,
-            }
-        );
+        client
+            .read_tls(&mut records.as_slice())
+            .unwrap();
+        client.process_new_packets().unwrap();
+        assert_eq!(client.tls13_tickets_received(), 2);
+        assert!(!client.wants_write());
+
+        let mut data = [0; 11];
+        client
+            .reader()
+            .read_exact(&mut data)
+            .unwrap();
+        assert_eq!(&data, b"server data");
+
+        client
+            .writer()
+            .write_all(b"client data")
+            .unwrap();
         records.clear();
         client.write_tls(&mut records).unwrap();
-        server.read_tls(&mut records.as_slice()).unwrap();
-        assert_eq!(
-            server.process_new_packets().unwrap_err(),
-            Error::AlertReceived(AlertDescription::UnexpectedMessage)
-        );
+        server
+            .read_tls(&mut records.as_slice())
+            .unwrap();
+        server.process_new_packets().unwrap();
+        server
+            .reader()
+            .read_exact(&mut data)
+            .unwrap();
+        assert_eq!(&data, b"client data");
     }
 
     #[cfg(feature = "tls12")]
@@ -495,6 +539,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server-resumption")]
     #[test]
     fn early_data_accepted_for_first_psk_identity() {
         let (selected, early_data_accepted) = resume_with_early_data(0);
@@ -502,6 +547,7 @@ mod tests {
         assert!(early_data_accepted);
     }
 
+    #[cfg(feature = "server-resumption")]
     #[test]
     fn early_data_rejected_for_later_psk_identity() {
         // RFC 9846 section 4.3.10: "In order to accept early data, the server MUST have
@@ -512,6 +558,7 @@ mod tests {
         assert!(!early_data_accepted);
     }
 
+    #[cfg(feature = "server-resumption")]
     /// Offer a resumable PSK at `index` (preceded by unknown identities) along with an
     /// early data request, returning the selected PSK index and whether early data was accepted.
     fn resume_with_early_data(index: usize) -> (Option<u16>, bool) {

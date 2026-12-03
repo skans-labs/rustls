@@ -948,18 +948,6 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             ));
         }
 
-        if !cfg!(feature = "compressed-cert")
-            && certreq
-                .extensions
-                .certificate_compression_algorithms
-                .is_some()
-        {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::UnsupportedExtension,
-                Error::General("certificate compression is disabled".into()),
-            ));
-        }
-
         #[cfg(feature = "compressed-cert")]
         let compat_compressor = certreq
             .extensions
@@ -1593,47 +1581,13 @@ struct ExpectTraffic {
 }
 
 impl ExpectTraffic {
-    #[cfg(not(feature = "client-resumption"))]
-    fn handle_new_ticket_impl(
-        &mut self,
-        _: &mut KernelContext<'_>,
-        _: &NewSessionTicketPayloadTls13,
-    ) -> Result<(), Error> {
-        Err(Error::InappropriateHandshakeMessage {
-            expect_types: Vec::new(),
-            got_type: HandshakeType::NewSessionTicket,
-        })
-    }
-
-    #[cfg(feature = "client-resumption")]
     fn handle_new_ticket_impl(
         &mut self,
         cx: &mut KernelContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
-        let secret = self
-            .resumption
-            .derive_ticket_psk(&nst.nonce.0);
-
+        #[cfg(feature = "client-resumption")]
         let now = self.config.current_time()?;
-
-        #[allow(unused_mut)]
-        let mut value = persist::Tls13ClientSessionValue::new(
-            self.suite,
-            nst.ticket.clone(),
-            secret.as_ref(),
-            cx.peer_certificates
-                .cloned()
-                .unwrap_or_default(),
-            &self.config.verifier,
-            &self.config.client_auth_cert_resolver,
-            now,
-            nst.lifetime,
-            nst.age_add,
-            nst.extensions
-                .max_early_data_size
-                .unwrap_or_default(),
-        );
 
         if cx.is_quic() {
             if let Some(sz) = nst.extensions.max_early_data_size {
@@ -1641,14 +1595,39 @@ impl ExpectTraffic {
                     return Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into());
                 }
             }
-
-            if let Some(quic_params) = &cx.quic.params {
-                value.set_quic_params(quic_params);
-            }
         }
 
-        self.session_storage
-            .insert_tls13_ticket(self.server_name.clone(), value);
+        #[cfg(feature = "client-resumption")]
+        {
+            let secret = self
+                .resumption
+                .derive_ticket_psk(&nst.nonce.0);
+            let mut value = persist::Tls13ClientSessionValue::new(
+                self.suite,
+                nst.ticket.clone(),
+                secret.as_ref(),
+                cx.peer_certificates
+                    .cloned()
+                    .unwrap_or_default(),
+                &self.config.verifier,
+                &self.config.client_auth_cert_resolver,
+                now,
+                nst.lifetime,
+                nst.age_add,
+                nst.extensions
+                    .max_early_data_size
+                    .unwrap_or_default(),
+            );
+
+            if cx.is_quic() {
+                if let Some(quic_params) = &cx.quic.params {
+                    value.set_quic_params(quic_params);
+                }
+            }
+
+            self.session_storage
+                .insert_tls13_ticket(self.server_name.clone(), value);
+        }
         Ok(())
     }
 
@@ -1657,31 +1636,16 @@ impl ExpectTraffic {
         cx: &mut ClientContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
-        #[cfg(feature = "client-resumption")]
-        {
-            let mut kcx = KernelContext {
-                peer_certificates: cx.common.peer_certificates.as_ref(),
-                protocol: cx.common.protocol,
-                quic: &cx.common.quic,
-            };
-            cx.common.tls13_tickets_received = cx
-                .common
-                .tls13_tickets_received
-                .saturating_add(1);
-            self.handle_new_ticket_impl(&mut kcx, nst)
-        }
-        #[cfg(not(feature = "client-resumption"))]
-        {
-            let _ = nst;
-            Err(Error::InappropriateHandshakeMessage {
-                expect_types: if cx.common.is_quic() {
-                    Vec::new()
-                } else {
-                    vec![HandshakeType::KeyUpdate]
-                },
-                got_type: HandshakeType::NewSessionTicket,
-            })
-        }
+        let mut kcx = KernelContext {
+            peer_certificates: cx.common.peer_certificates.as_ref(),
+            protocol: cx.common.protocol,
+            quic: &cx.common.quic,
+        };
+        cx.common.tls13_tickets_received = cx
+            .common
+            .tls13_tickets_received
+            .saturating_add(1);
+        self.handle_new_ticket_impl(&mut kcx, nst)
     }
 
     fn handle_key_update(

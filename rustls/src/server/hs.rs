@@ -374,7 +374,20 @@ impl ExpectClientHello {
                     PeerIncompatible::Tls13RequiredForQuic,
                 ));
             } else {
-                ProtocolVersion::TLSv1_2
+                // Without `tls12` no TLS 1.2 suite can be configured, so the
+                // `tls12_enabled` check above already refused: TLS 1.2 is
+                // unreachable here.
+                #[cfg(feature = "tls12")]
+                {
+                    ProtocolVersion::TLSv1_2
+                }
+                #[cfg(not(feature = "tls12"))]
+                {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::ProtocolVersion,
+                        PeerIncompatible::Tls12NotOfferedOrEnabled,
+                    ));
+                }
             }
         } else if u16::from(client_hello.client_version) < u16::from(ProtocolVersion::TLSv1_2) {
             return Err(cx.common.send_fatal_alert(
@@ -392,7 +405,19 @@ impl ExpectClientHello {
                 PeerIncompatible::SupportedVersionsExtensionRequired,
             ));
         } else {
-            ProtocolVersion::TLSv1_2
+            // Without `tls12` the arm above already refused (TLS 1.3 is the
+            // only configurable version): TLS 1.2 is unreachable here.
+            #[cfg(feature = "tls12")]
+            {
+                ProtocolVersion::TLSv1_2
+            }
+            #[cfg(not(feature = "tls12"))]
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::ProtocolVersion,
+                    PeerIncompatible::Tls12NotOfferedOrEnabled,
+                ));
+            }
         };
 
         cx.common.negotiated_version = Some(version);
@@ -560,6 +585,8 @@ impl ExpectClientHello {
         // on the offered and supported groups.
         let mut ecdhe_possible = false;
         let mut ffdhe_possible = false;
+        // Without `tls12` nothing reads whether a DHE group was offered.
+        #[cfg(feature = "tls12")]
         let mut ffdhe_offered = false;
         let mut supported_groups = Vec::with_capacity(client_groups.len());
 
@@ -576,7 +603,10 @@ impl ExpectClientHello {
             match offered_group.key_exchange_algorithm() {
                 KeyExchangeAlgorithm::DHE => {
                     ffdhe_possible |= supported.is_some();
-                    ffdhe_offered = true;
+                    #[cfg(feature = "tls12")]
+                    {
+                        ffdhe_offered = true;
+                    }
                 }
                 KeyExchangeAlgorithm::ECDHE => {
                     ecdhe_possible |= supported.is_some();
@@ -586,16 +616,28 @@ impl ExpectClientHello {
             supported_groups.push(supported);
         }
 
-        let first_supported_dhe_kxg = if selected_version == ProtocolVersion::TLSv1_2 {
+        let first_supported_dhe_kxg: Option<&&'static dyn SupportedKxGroup> =
+            if selected_version == ProtocolVersion::TLSv1_2 {
+            // Without `tls12` no TLS 1.2 suite can be selected, so this branch
+            // is unreachable; behave as if no DHE group matched.
+            #[cfg(not(feature = "tls12"))]
+            {
+                None
+            }
             // https://datatracker.ietf.org/doc/html/rfc7919#section-4 (paragraph 2)
-            let first_supported_dhe_kxg = self
-                .config
-                .provider
-                .kx_groups
-                .iter()
-                .find(|skxg| skxg.name().key_exchange_algorithm() == KeyExchangeAlgorithm::DHE);
-            ffdhe_possible |= !ffdhe_offered && first_supported_dhe_kxg.is_some();
-            first_supported_dhe_kxg
+            #[cfg(feature = "tls12")]
+            {
+                let first_supported_dhe_kxg = self
+                    .config
+                    .provider
+                    .kx_groups
+                    .iter()
+                    .find(|skxg| {
+                        skxg.name().key_exchange_algorithm() == KeyExchangeAlgorithm::DHE
+                    });
+                ffdhe_possible |= !ffdhe_offered && first_supported_dhe_kxg.is_some();
+                first_supported_dhe_kxg
+            }
         } else {
             // In TLS1.3, the server may only directly negotiate a group.
             None

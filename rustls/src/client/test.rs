@@ -61,6 +61,26 @@ mod tests {
         assert!(ch.extensions.session_ticket.is_none());
     }
 
+    #[cfg(not(feature = "client-resumption"))]
+    #[test]
+    fn trimmed_client_omits_resumption_extensions() {
+        let mut config =
+            ClientConfig::builder_with_provider(super::provider::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots())
+                .with_no_client_auth();
+        config.send_ticket_request = Some(crate::client::TicketRequest {
+            new_session_count: 2,
+            resumption_count: 1,
+        });
+        let hello = client_hello_sent_for_config(config).unwrap();
+        assert!(hello.extensions.ticket_request.is_none());
+        assert!(hello.extensions.preshared_key_modes.is_none());
+        assert!(hello.extensions.preshared_key_offer.is_none());
+        assert!(hello.extensions.session_ticket.is_none());
+    }
+
     #[test]
     fn test_no_renegotiation_scsv_on_tls_1_3() {
         let ch = client_hello_sent_for_config(

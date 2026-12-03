@@ -2105,6 +2105,27 @@ fn client_auth_works() {
     }
 }
 
+#[cfg(not(feature = "server-client-auth"))]
+#[test]
+fn trimmed_server_rejects_a_client_auth_configuration() {
+    let provider = provider::default_provider();
+    let kt = KeyType::EcdsaP256;
+    for version in rustls::ALL_VERSIONS {
+        let client_config = make_client_config_with_versions_with_auth(kt, &[version], &provider);
+        let server_config = make_server_config_with_mandatory_client_auth(kt, &provider);
+        let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+        assert_eq!(
+            do_handshake_until_both_error(&mut client, &mut server),
+            Err(vec![
+                ErrorFromPeer::Server(Error::General(
+                    "client authentication not supported in this build".into()
+                )),
+                ErrorFromPeer::Client(Error::AlertReceived(AlertDescription::InternalError)),
+            ])
+        );
+    }
+}
+
 #[test]
 fn client_mandatory_auth_client_revocation_works() {
     let provider = provider::default_provider();

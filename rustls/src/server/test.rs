@@ -88,6 +88,146 @@ mod tests {
         CipherSuiteCommon, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, version,
     };
 
+    #[cfg(any(not(feature = "compressed-cert"), not(feature = "server-resumption")))]
+    #[test]
+    fn trimmed_server_alerts_on_disabled_client_hello_extensions() {
+        let provider = super::provider::default_provider();
+        let config = Arc::new(
+            ServerConfig::builder_with_provider(provider.into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(server_cert(), server_key())
+                .unwrap(),
+        );
+        let mut hellos = Vec::new();
+        #[cfg(not(feature = "compressed-cert"))]
+        {
+            let mut hello = minimal_client_hello();
+            hello.extensions.certificate_compression_algorithms =
+                Some(vec![crate::CertificateCompressionAlgorithm::Brotli]);
+            hellos.push(hello);
+        }
+        #[cfg(not(feature = "server-resumption"))]
+        {
+            let mut hello = minimal_client_hello();
+            hello.extensions.ticket_request = Some(crate::msgs::handshake::ClientTicketRequest {
+                new_session_count: 1,
+                resumption_count: 1,
+            });
+            hellos.push(hello);
+
+            let mut hello = minimal_client_hello();
+            hello.extensions.preshared_key_modes = Some(PskKeyExchangeModes {
+                psk: false,
+                psk_dhe: true,
+            });
+            hellos.push(hello.clone());
+            hello.extensions.preshared_key_offer = Some(PresharedKeyOffer::new(
+                PresharedKeyIdentity::new(vec![0; 16], 0),
+                vec![0; 32],
+            ));
+            hellos.push(hello);
+        }
+        for hello in hellos {
+            let message = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ClientHello(hello),
+                )),
+            };
+            let mut server = ServerConnection::new(config.clone()).unwrap();
+            server
+                .read_tls(&mut message.into_wire_bytes().as_slice())
+                .unwrap();
+            assert!(server.process_new_packets().is_err());
+            let mut alert = Vec::new();
+            server.write_tls(&mut alert).unwrap();
+            assert_eq!(
+                alert,
+                [
+                    21,
+                    3,
+                    3,
+                    0,
+                    2,
+                    2,
+                    u8::from(crate::AlertDescription::UnsupportedExtension),
+                ]
+            );
+        }
+    }
+
+    #[cfg(not(feature = "client-resumption"))]
+    #[test]
+    fn trimmed_client_alerts_on_a_tls13_session_ticket() {
+        use crate::msgs::handshake::NewSessionTicketPayloadTls13;
+        use crate::{AlertDescription, ClientConfig, ClientConnection, HandshakeType, RootCertStore};
+
+        let provider = Arc::new(super::provider::default_provider());
+        let config = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(server_cert(), server_key())
+            .unwrap();
+        let mut server = ServerConnection::new(config.into()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                &include_bytes!("../../../test-ca/rsa-2048/ca.der")[..],
+            ))
+            .unwrap();
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client =
+            ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+
+        let mut records = Vec::new();
+        while server.is_handshaking() || client.is_handshaking() {
+            records.clear();
+            client.write_tls(&mut records).unwrap();
+            server.read_tls(&mut records.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            records.clear();
+            server.write_tls(&mut records).unwrap();
+            client.read_tls(&mut records.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+
+        server.send_msg(
+            Message {
+                version: ProtocolVersion::TLSv1_3,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::NewSessionTicketTls13(NewSessionTicketPayloadTls13::new(
+                        60, 0, vec![1], vec![2],
+                    )),
+                )),
+            },
+            true,
+        );
+        records.clear();
+        server.write_tls(&mut records).unwrap();
+        client.read_tls(&mut records.as_slice()).unwrap();
+        assert_eq!(
+            client.process_new_packets().unwrap_err(),
+            Error::InappropriateHandshakeMessage {
+                expect_types: vec![HandshakeType::KeyUpdate],
+                got_type: HandshakeType::NewSessionTicket,
+            }
+        );
+        records.clear();
+        client.write_tls(&mut records).unwrap();
+        server.read_tls(&mut records.as_slice()).unwrap();
+        assert_eq!(
+            server.process_new_packets().unwrap_err(),
+            Error::AlertReceived(AlertDescription::UnexpectedMessage)
+        );
+    }
+
     #[cfg(feature = "tls12")]
     #[test]
     fn test_server_rejects_no_extended_master_secret_extension_when_require_ems_or_fips() {

@@ -325,8 +325,7 @@ impl ExpectClientHello {
         extra_exts: ServerExtensionsInput<'static>,
     ) -> Self {
         let mut transcript_buffer = HandshakeHashBuffer::new();
-
-        if config.verifier.offer_client_auth() {
+        if cfg!(feature = "server-client-auth") && config.verifier.offer_client_auth() {
             transcript_buffer.set_client_auth_enabled();
         }
 
@@ -419,6 +418,14 @@ impl ExpectClientHello {
                 ));
             }
         };
+
+        #[cfg(not(feature = "server-client-auth"))]
+        if self.config.verifier.offer_client_auth() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("client authentication not supported in this build".into()),
+            ));
+        }
 
         cx.common.negotiated_version = Some(version);
 

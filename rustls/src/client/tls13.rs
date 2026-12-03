@@ -11,7 +11,9 @@ use crate::check::inappropriate_handshake_message;
 #[cfg(feature = "client-resumption")]
 use crate::client::ClientSessionStore;
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
-use crate::client::ech::{self, EchState, EchStatus};
+#[cfg(feature = "ech")]
+use crate::client::ech::EchState;
+use crate::client::ech::{self, EchStatus};
 use crate::client::{ClientConfig, hs};
 use crate::common_state::{
     CommonState, HandshakeFlightTls13, HandshakeKind, KxState, Protocol, Side, State,
@@ -77,13 +79,13 @@ static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
 pub(super) fn handle_server_hello(
     cx: &mut ClientContext<'_>,
     server_hello: &ServerHelloPayload,
-    mut randoms: ConnectionRandoms,
+    randoms: ConnectionRandoms,
     suite: &'static Tls13CipherSuite,
-    mut transcript: HandshakeHash,
+    transcript: HandshakeHash,
     early_data_key_schedule: Option<KeyScheduleEarly>,
     our_key_share: Box<dyn ActiveKeyExchange>,
-    server_hello_msg: &Message<'_>,
-    ech_state: Option<EchState>,
+    #[cfg(feature = "ech")] server_hello_msg: &Message<'_>,
+    #[cfg(feature = "ech")] ech_state: Option<EchState>,
     input: ClientHelloInput,
 ) -> hs::NextStateOrError<'static> {
     validate_server_hello(cx.common, server_hello)?;
@@ -102,8 +104,8 @@ pub(super) fn handle_server_hello(
         config,
         resuming,
         mut sent_tls13_fake_ccs,
-        mut hello,
-        mut server_name,
+        hello,
+        server_name,
         ..
     } = input;
 
@@ -183,9 +185,14 @@ pub(super) fn handle_server_hello(
                 .send_fatal_alert(AlertDescription::IllegalParameter, err)
         })?;
 
-    let mut key_schedule = key_schedule_pre_handshake.into_handshake(shared_secret);
+    let key_schedule = key_schedule_pre_handshake.into_handshake(shared_secret);
+
+    #[cfg(feature = "ech")]
+    let (mut key_schedule, mut transcript, mut randoms, mut hello, mut server_name) =
+        (key_schedule, transcript, randoms, hello, server_name);
 
     // If we have ECH state, check that the server accepted our offer.
+    #[cfg(feature = "ech")]
     if let Some(ech_state) = ech_state {
         let Message {
             payload:

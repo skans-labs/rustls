@@ -306,14 +306,9 @@ pub struct TicketRequest {
 }
 
 impl ClientConfig {
-    /// The configured ECH mode; `None` without the `ech` feature, which lets
-    /// the linker drop the ECH code.
+    #[cfg(feature = "ech")]
     pub(super) fn ech_mode(&self) -> Option<&EchMode> {
-        if cfg!(feature = "ech") {
-            self.ech_mode.as_ref()
-        } else {
-            None
-        }
+        self.ech_mode.as_ref()
     }
 
     /// Create a builder for a client configuration with

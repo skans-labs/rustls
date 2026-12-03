@@ -1,38 +1,45 @@
-use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::iter;
 
-use pki_types::{DnsName, EchConfigListBytes, ServerName};
-use subtle::ConstantTimeEq;
+use pki_types::EchConfigListBytes;
 
-use crate::CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV;
-#[cfg(any(feature = "client-resumption", test))]
-use crate::client::tls13;
-use crate::crypto::SecureRandom;
-use crate::crypto::hash::Hash;
-use crate::crypto::hpke::{EncapsulatedSecret, Hpke, HpkePublicKey, HpkeSealer, HpkeSuite};
-use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
-use crate::log::{debug, trace, warn};
-use crate::msgs::base::{Payload, PayloadU16};
+use crate::crypto::hpke::{Hpke, HpkePublicKey, HpkeSuite};
+use crate::log::{debug, warn};
 use crate::msgs::codec::{Codec, Reader};
-use crate::msgs::enums::{ExtensionType, HpkeKem};
-use crate::msgs::handshake::{
-    ClientExtensions, ClientHelloPayload, EchConfigContents, EchConfigPayload, Encoding,
-    EncryptedClientHello, EncryptedClientHelloOuter, HandshakeMessagePayload, HandshakePayload,
-    HelloRetryRequest, HpkeKeyConfig, HpkeSymmetricCipherSuite, PresharedKeyBinder,
-    PresharedKeyOffer, Random, ServerHelloPayload, ServerNamePayload,
+use crate::msgs::handshake::EchConfigPayload;
+use crate::{AlertDescription, CommonState, EncryptedClientHelloError, Error, PeerIncompatible};
+
+#[cfg(any(feature = "ech", test))]
+use {
+    crate::CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV,
+    crate::crypto::SecureRandom,
+    crate::crypto::hash::Hash,
+    crate::crypto::hpke::{EncapsulatedSecret, HpkeSealer},
+    crate::hash_hs::{HandshakeHash, HandshakeHashBuffer},
+    crate::log::trace,
+    crate::msgs::base::{Payload, PayloadU16},
+    crate::msgs::enums::{ExtensionType, HpkeKem},
+    crate::msgs::handshake::{
+        ClientExtensions, ClientHelloPayload, EchConfigContents, Encoding, EncryptedClientHello,
+        EncryptedClientHelloOuter, HandshakeMessagePayload, HandshakePayload, HelloRetryRequest,
+        HpkeKeyConfig, HpkeSymmetricCipherSuite, PresharedKeyBinder, PresharedKeyOffer, Random,
+        ServerHelloPayload, ServerNamePayload,
+    },
+    crate::msgs::message::{Message, MessagePayload},
+    crate::msgs::persist::{self, Retrieved},
+    crate::tls13::key_schedule::{
+        KeyScheduleEarly, KeyScheduleHandshakeStart, server_ech_hrr_confirmation_secret,
+    },
+    crate::{PeerMisbehaved, ProtocolVersion, Tls13CipherSuite},
+    alloc::{boxed::Box, vec},
+    core::iter,
+    pki_types::{DnsName, ServerName},
+    subtle::ConstantTimeEq,
 };
-use crate::msgs::message::{Message, MessagePayload};
-use crate::msgs::persist;
-use crate::msgs::persist::Retrieved;
-use crate::tls13::key_schedule::{
-    KeyScheduleEarly, KeyScheduleHandshakeStart, server_ech_hrr_confirmation_secret,
-};
-use crate::{
-    AlertDescription, ClientConfig, CommonState, EncryptedClientHelloError, Error,
-    PeerIncompatible, PeerMisbehaved, ProtocolVersion, Tls13CipherSuite,
-};
+
+#[cfg(feature = "ech")]
+use crate::ClientConfig;
+#[cfg(all(any(feature = "ech", test), any(feature = "client-resumption", test)))]
+use crate::client::tls13;
 
 /// Controls how Encrypted Client Hello (ECH) is used in a client handshake.
 #[derive(Clone, Debug)]
@@ -76,6 +83,7 @@ impl From<EchGreaseConfig> for EchMode {
 #[derive(Clone, Debug)]
 pub struct EchConfig {
     /// The selected EchConfig.
+    #[cfg_attr(not(feature = "ech"), allow(dead_code))]
     pub(crate) config: EchConfigPayload,
 
     /// An HPKE instance corresponding to a suite from the `config` we have selected as
@@ -159,6 +167,7 @@ impl EchConfig {
         Err(EncryptedClientHelloError::NoCompatibleConfig.into())
     }
 
+    #[cfg(feature = "ech")]
     pub(super) fn state(
         &self,
         server_name: ServerName<'static>,
@@ -178,6 +187,7 @@ impl EchConfig {
     /// Compute the HPKE `SetupBaseS` `info` parameter for this ECH configuration.
     ///
     /// See <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-6.1>.
+    #[cfg(any(feature = "ech", test))]
     pub(crate) fn hpke_info(&self) -> Vec<u8> {
         let mut info = Vec::with_capacity(128);
         // "tls ech" || 0x00 || ECHConfig
@@ -191,6 +201,7 @@ impl EchConfig {
 #[derive(Clone, Debug)]
 pub struct EchGreaseConfig {
     pub(crate) suite: &'static dyn Hpke,
+    #[cfg_attr(not(feature = "ech"), allow(dead_code))]
     pub(crate) placeholder_key: HpkePublicKey,
 }
 
@@ -215,6 +226,7 @@ impl EchGreaseConfig {
     ///
     /// See <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#name-grease-ech> for
     /// more information.
+    #[cfg(feature = "ech")]
     pub(crate) fn grease_ext(
         &self,
         secure_random: &'static dyn SecureRandom,
@@ -294,6 +306,7 @@ pub enum EchStatus {
 }
 
 /// Contextual data for a TLS client handshake that has offered encrypted client hello (ECH).
+#[cfg(any(feature = "ech", test))]
 pub(crate) struct EchState {
     // The public DNS name from the ECH configuration we've chosen - this is included as the SNI
     // value for the "outer" client hello. It can only be a DnsName, not an IP address.
@@ -332,6 +345,7 @@ pub(crate) struct EchState {
     accepted_by_hello_retry_request: Option<bool>,
 }
 
+#[cfg(any(feature = "ech", test))]
 impl EchState {
     pub(crate) fn new(
         config: &EchConfig,
@@ -848,12 +862,14 @@ impl EchState {
 /// - an exterior length (3 bytes),
 /// - the legacy_version (2 bytes), and
 /// - the balance of the random field (24 bytes).
+#[cfg(any(feature = "ech", test))]
 const SERVER_HELLO_ECH_CONFIRMATION_SPAN: core::ops::Range<usize> =
     (1 + 3 + 2 + 24)..(1 + 3 + 2 + 32);
 
 /// Returned from EchState::check_acceptance when the server has accepted the ECH offer.
 ///
 /// Holds the state required to continue the handshake with the inner hello from the ECH offer.
+#[cfg(any(feature = "ech", test))]
 pub(crate) struct EchAccepted {
     pub(crate) transcript: HandshakeHash,
     pub(crate) random: Random,

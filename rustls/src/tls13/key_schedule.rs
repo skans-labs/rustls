@@ -204,6 +204,7 @@ impl KeyScheduleHandshakeStart {
         new
     }
 
+    #[cfg(any(feature = "ech", test))]
     pub(crate) fn server_ech_confirmation_secret(
         &mut self,
         client_hello_inner_random: &[u8],
@@ -958,6 +959,7 @@ fn hkdf_expand_label_slice(
     })
 }
 
+#[cfg(any(feature = "ech", test))]
 pub(crate) fn server_ech_hrr_confirmation_secret(
     hkdf_provider: &'static dyn Hkdf,
     client_hello_inner_random: &[u8],
@@ -1025,7 +1027,9 @@ enum SecretKind {
     ExporterMasterSecret,
     ResumptionMasterSecret,
     DerivedSecret,
+    #[cfg(any(feature = "ech", test))]
     ServerEchConfirmationSecret,
+    #[cfg(any(feature = "ech", test))]
     ServerEchHrrConfirmationSecret,
 }
 
@@ -1043,8 +1047,10 @@ impl SecretKind {
             ResumptionMasterSecret => b"res master",
             DerivedSecret => b"derived",
             // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2
+            #[cfg(any(feature = "ech", test))]
             ServerEchConfirmationSecret => b"ech accept confirmation",
             // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2.1
+            #[cfg(any(feature = "ech", test))]
             ServerEchHrrConfirmationSecret => b"hrr ech accept confirmation",
         }
     }

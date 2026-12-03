@@ -15,10 +15,13 @@ use crate::SupportedCipherSuite;
 #[cfg(feature = "logging")]
 use crate::bs_debug;
 use crate::check::inappropriate_handshake_message;
+#[cfg(feature = "ech")]
+use crate::client::EchMode;
 use crate::client::client_conn::ClientConnectionData;
 use crate::client::common::ClientHelloDetails;
+#[cfg(feature = "ech")]
 use crate::client::ech::EchState;
-use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
+use crate::client::{ClientConfig, EchStatus, tls13};
 use crate::common_state::{CommonState, HandshakeKind, KxState, State};
 use crate::conn::ConnectionRandoms;
 use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
@@ -30,12 +33,13 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
 use crate::msgs::base::Payload;
 use crate::msgs::enums::{Compression, ExtensionType};
+#[cfg(feature = "ech")]
+use crate::msgs::handshake::EncryptedClientHello;
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
-    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
-    TransportParameters,
+    ClientSessionTicket, ClientTicketRequest, HandshakeMessagePayload, HandshakePayload,
+    HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random, ServerNamePayload,
+    SessionId, SupportedEcPointFormats, SupportedProtocolVersions, TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -61,6 +65,7 @@ struct ExpectServerHello {
     early_data_key_schedule: Option<KeyScheduleEarly>,
     offered_key_share: Option<Box<dyn ActiveKeyExchange>>,
     suite: Option<SupportedCipherSuite>,
+    #[cfg(feature = "ech")]
     ech_state: Option<EchState>,
 }
 
@@ -77,6 +82,7 @@ pub(super) struct ClientHelloInput {
     pub(super) hello: ClientHelloDetails,
     pub(super) session_id: SessionId,
     pub(super) server_name: ServerName<'static>,
+    #[cfg(feature = "ech")]
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
 }
 
@@ -137,6 +143,7 @@ impl ClientHelloInput {
             hello,
             session_id,
             server_name,
+            #[cfg(feature = "ech")]
             prev_ech_ext: None,
             config,
         })
@@ -166,6 +173,7 @@ impl ClientHelloInput {
             None
         };
 
+        #[cfg(feature = "ech")]
         let ech_state = match self.config.ech_mode() {
             Some(EchMode::Enable(ech_config)) => {
                 Some(ech_config.state(self.server_name.clone(), &self.config)?)
@@ -181,6 +189,7 @@ impl ClientHelloInput {
             None,
             self,
             cx,
+            #[cfg(feature = "ech")]
             ech_state,
         )
     }
@@ -199,12 +208,14 @@ fn emit_client_hello_for_retry(
     suite: Option<SupportedCipherSuite>,
     mut input: ClientHelloInput,
     cx: &mut ClientContext<'_>,
-    mut ech_state: Option<EchState>,
+    #[cfg(feature = "ech")] mut ech_state: Option<EchState>,
 ) -> NextStateOrError<'static> {
     let config = &input.config;
     // Defense in depth: the ECH state should be None if ECH is disabled based on config
     // builder semantics.
-    let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
+    let forbids_tls12 = cx.common.is_quic();
+    #[cfg(feature = "ech")]
+    let forbids_tls12 = forbids_tls12 || ech_state.is_some();
 
     let supported_versions = SupportedProtocolVersions {
         tls12: config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
@@ -271,22 +282,18 @@ fn emit_client_hello_for_retry(
         exts.ec_point_formats = Some(SupportedEcPointFormats::default());
     }
 
-    exts.server_name = match (ech_state.as_ref(), config.enable_sni) {
-        // If we have ECH state we have a "cover name" to send in the outer hello
-        // as the SNI domain name. This happens unconditionally so we ignore the
-        // `enable_sni` value. That will be used later to decide what to do for
-        // the protected inner hello's SNI.
-        (Some(ech_state), _) => Some(ServerNamePayload::from(&ech_state.outer_name)),
-
-        // If we have no ECH state, and SNI is enabled, try to use the input server_name
-        // for the SNI domain name.
-        (None, true) => match &input.server_name {
-            ServerName::DnsName(dns_name) => Some(ServerNamePayload::from(dns_name)),
-            _ => None,
-        },
-
-        // If we have no ECH state, and SNI is not enabled, there's nothing to do.
-        (None, false) => None,
+    exts.server_name = match (
+        #[cfg(feature = "ech")]
+        ech_state.as_ref(),
+        &input.server_name,
+        config.enable_sni,
+    ) {
+        // The outer hello uses the ECH cover name regardless of the inner
+        // hello's SNI setting.
+        #[cfg(feature = "ech")]
+        (Some(ech_state), ..) => Some(ServerNamePayload::from(&ech_state.outer_name)),
+        (.., ServerName::DnsName(dns_name), true) => Some(ServerNamePayload::from(dns_name)),
+        _ => None,
     };
 
     if let Some(key_share) = &key_share {
@@ -376,6 +383,7 @@ fn emit_client_hello_for_retry(
     // If this is a second client hello we're constructing in response to an HRR, and
     // we've rejected ECH or sent GREASE ECH, then we need to carry forward the
     // exact same ECH extension we used in the first hello.
+    #[cfg(feature = "ech")]
     if matches!(cx.data.ech_status, EchStatus::Rejected | EchStatus::Grease) & retryreq.is_some() {
         if let Some(prev_ech_ext) = input.prev_ech_ext.take() {
             exts.encrypted_client_hello = Some(prev_ech_ext);
@@ -404,6 +412,7 @@ fn emit_client_hello_for_retry(
         cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
     }
 
+    #[cfg_attr(not(feature = "ech"), allow(unused_mut))]
     let mut chp_payload = ClientHelloPayload {
         client_version: ProtocolVersion::TLSv1_2,
         random: input.random,
@@ -413,6 +422,7 @@ fn emit_client_hello_for_retry(
         extensions: exts,
     };
 
+    #[cfg(feature = "ech")]
     let ech_grease_ext = config
         .ech_mode()
         .and_then(|mode| match mode {
@@ -424,6 +434,7 @@ fn emit_client_hello_for_retry(
             _ => None,
         });
 
+    #[cfg(feature = "ech")]
     match (cx.data.ech_status, &mut ech_state) {
         // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
         // we need to replace the client hello payload with an ECH client hello payload.
@@ -463,9 +474,14 @@ fn emit_client_hello_for_retry(
     #[cfg(not(feature = "client-resumption"))]
     let chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
 
-    let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
+    let tls13_early_data_key_schedule: Option<(&crate::Tls13CipherSuite, KeyScheduleEarly)> = match (
+        #[cfg(feature = "ech")]
+        ech_state.as_mut(),
+        tls13_session,
+    ) {
         // If we're performing ECH and resuming, then the PSK binder will have been dealt with
         // separately, and we need to take the early_data_key_schedule computed for the inner hello.
+        #[cfg(feature = "ech")]
         (Some(ech_state), Some(tls13_session)) => ech_state
             .early_data_key_schedule
             .take()
@@ -476,7 +492,7 @@ fn emit_client_hello_for_retry(
         #[cfg(feature = "client-resumption")]
         // When we're not doing ECH and resuming, then the PSK binder need to be filled in as
         // normal.
-        (_, Some(tls13_session)) => Some((
+        (.., Some(tls13_session)) => Some((
             tls13_session.suite(),
             tls13::fill_in_psk_binder(&tls13_session, &transcript_buffer, &mut chp),
         )),
@@ -519,6 +535,8 @@ fn emit_client_hello_for_retry(
                 return schedule;
             }
 
+            let (transcript_buffer, random) = (&transcript_buffer, &input.random.0);
+            #[cfg(feature = "ech")]
             let (transcript_buffer, random) = match &ech_state {
                 // When using ECH the early data key schedule is derived based on the inner
                 // hello transcript and random.
@@ -526,7 +544,7 @@ fn emit_client_hello_for_retry(
                     &ech_state.inner_hello_transcript,
                     &ech_state.inner_hello_random.0,
                 ),
-                None => (&transcript_buffer, &input.random.0),
+                None => (transcript_buffer, random),
             };
 
             tls13::derive_early_traffic_secret(
@@ -547,6 +565,7 @@ fn emit_client_hello_for_retry(
         early_data_key_schedule,
         offered_key_share: key_share,
         suite,
+        #[cfg(feature = "ech")]
         ech_state,
     };
 
@@ -862,7 +881,9 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     self.early_data_key_schedule,
                     // We always send a key share when TLS 1.3 is enabled.
                     self.offered_key_share.unwrap(),
+                    #[cfg(feature = "ech")]
                     &m,
+                    #[cfg(feature = "ech")]
                     self.ech_state,
                     self.input,
                 )
@@ -888,7 +909,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
     }
 
     fn handle_hello_retry_request(
-        mut self,
+        #[cfg_attr(not(feature = "ech"), allow(unused_mut))] mut self,
         cx: &mut ClientContext<'_>,
         m: Message<'_>,
     ) -> NextStateOrError<'static> {
@@ -1010,6 +1031,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
         cx.common.handshake_kind = Some(HandshakeKind::FullWithHelloRetryRequest);
 
         // If we offered ECH, we need to confirm that the server accepted it.
+        #[cfg(feature = "ech")]
         if let Some(ech_state) = self.next.ech_state.as_mut() {
             let Some(tls13_cs) = cs.tls13() else {
                 unreachable!("ECH state should only be set when TLS 1.3 was negotiated")
@@ -1033,6 +1055,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
 
         // If we offered ECH and the server accepted, we also need to update the separate
         // ECH transcript with the hello retry request message.
+        #[cfg(feature = "ech")]
         if let Some(ech_state) = self.next.ech_state.as_mut() {
             ech_state.transcript_hrr_update(cs.hash_provider(), &m);
         }
@@ -1065,6 +1088,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
             Some(cs),
             self.next.input,
             cx,
+            #[cfg(feature = "ech")]
             self.next.ech_state,
         )
     }

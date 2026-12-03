@@ -156,6 +156,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn client_rejects_unsolicited_ech_in_hello_retry_request() {
+        use crate::enums::AlertDescription;
+        use crate::msgs::base::Payload;
+        use crate::msgs::enums::AlertLevel;
+
+        let config =
+            ClientConfig::builder_with_provider(super::provider::default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots())
+                .with_no_client_auth();
+        let mut conn =
+            ClientConnection::new(config.into(), ServerName::try_from("localhost").unwrap())
+                .unwrap();
+
+        let mut sent = Vec::new();
+        conn.write_tls(&mut sent).unwrap();
+        let hello = OutboundOpaqueMessage::read(&mut Reader::init(&sent))
+            .unwrap()
+            .into_plain_message();
+        let hello = Message::try_from(hello).unwrap();
+        let hello = require_handshake_msg!(
+            hello,
+            crate::enums::HandshakeType::ClientHello,
+            HandshakePayload::ClientHello
+        )
+        .unwrap();
+        assert!(hello.encrypted_client_hello.is_none());
+
+        let hrr = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                    cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    legacy_version: ProtocolVersion::TLSv1_2,
+                    session_id: hello.session_id,
+                    extensions: HelloRetryRequestExtensions {
+                        cookie: Some(PayloadU16::new(vec![1, 2, 3, 4])),
+                        supported_versions: Some(ProtocolVersion::TLSv1_3),
+                        encrypted_client_hello: Some(Payload::Borrowed(&[0; 8])),
+                        ..HelloRetryRequestExtensions::default()
+                    },
+                }),
+            )),
+        };
+        conn.read_tls(&mut hrr.into_wire_bytes().as_slice())
+            .unwrap();
+        assert_eq!(
+            conn.process_new_packets().unwrap_err(),
+            PeerMisbehaved::IllegalHelloRetryRequestWithInvalidEch.into()
+        );
+
+        let mut alert = Vec::new();
+        conn.write_tls(&mut alert).unwrap();
+        let alert = OutboundOpaqueMessage::read(&mut Reader::init(&alert))
+            .unwrap()
+            .into_plain_message();
+        let MessagePayload::Alert(alert) = Message::try_from(alert).unwrap().payload else {
+            panic!("expected an alert");
+        };
+        assert_eq!(alert.level, AlertLevel::Fatal);
+        assert_eq!(alert.description, AlertDescription::UnsupportedExtension);
+    }
+
     #[cfg(feature = "tls12")]
     #[test]
     fn test_client_rejects_no_extended_master_secret_extension_when_require_ems_or_fips() {

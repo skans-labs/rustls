@@ -1332,18 +1332,20 @@ pub(crate) struct ClientHelloPayload {
 }
 
 impl ClientHelloPayload {
+    #[cfg(any(feature = "ech", test))]
     pub(crate) fn ech_inner_encoding(&self, to_compress: Vec<ExtensionType>) -> Vec<u8> {
         let mut bytes = Vec::new();
         self.payload_encode(&mut bytes, Encoding::EchInnerHello { to_compress });
         bytes
     }
 
-    pub(crate) fn payload_encode(&self, bytes: &mut Vec<u8>, purpose: Encoding) {
+    pub(crate) fn payload_encode(&self, bytes: &mut Vec<u8>, _purpose: Encoding) {
         self.client_version.encode(bytes);
         self.random.encode(bytes);
 
-        match purpose {
+        match _purpose {
             // SessionID is required to be empty in the encoded inner client hello.
+            #[cfg(any(feature = "ech", test))]
             Encoding::EchInnerHello { .. } => SessionId::empty().encode(bytes),
             _ => self.session_id.encode(bytes),
         }
@@ -1351,26 +1353,25 @@ impl ClientHelloPayload {
         self.cipher_suites.encode(bytes);
         self.compression_methods.encode(bytes);
 
-        let to_compress = match purpose {
-            Encoding::EchInnerHello { to_compress } if !to_compress.is_empty() => to_compress,
-            _ => {
-                self.extensions.encode(bytes);
+        #[cfg(any(feature = "ech", test))]
+        if let Encoding::EchInnerHello { to_compress } = _purpose {
+            if !to_compress.is_empty() {
+                let mut compressed = self.extensions.clone();
+
+                // First, eliminate the full-fat versions of the extensions
+                for e in &to_compress {
+                    compressed.clear(*e);
+                }
+
+                // Replace with the marker noting which extensions were elided.
+                compressed.encrypted_client_hello_outer = Some(to_compress);
+
+                compressed.encode(bytes);
                 return;
             }
-        };
-
-        let mut compressed = self.extensions.clone();
-
-        // First, eliminate the full-fat versions of the extensions
-        for e in &to_compress {
-            compressed.clear(*e);
         }
 
-        // Replace with the marker noting which extensions were elided.
-        compressed.encrypted_client_hello_outer = Some(to_compress);
-
-        // And encode as normal.
-        compressed.encode(bytes);
+        self.extensions.encode(bytes);
     }
 
     pub(crate) fn has_keyshare_extension_with_duplicates(&self) -> bool {
@@ -1558,19 +1559,20 @@ impl Codec<'_> for HelloRetryRequest {
 }
 
 impl HelloRetryRequest {
-    fn payload_encode(&self, bytes: &mut Vec<u8>, purpose: Encoding) {
+    fn payload_encode(&self, bytes: &mut Vec<u8>, _purpose: Encoding) {
         self.legacy_version.encode(bytes);
         HELLO_RETRY_REQUEST_RANDOM.encode(bytes);
         self.session_id.encode(bytes);
         self.cipher_suite.encode(bytes);
         Compression::Null.encode(bytes);
 
-        match purpose {
+        match _purpose {
             // For the purpose of ECH confirmation, the Encrypted Client Hello extension
             // must have its payload replaced by 8 zero bytes.
             //
             // See draft-ietf-tls-esni-18 7.2.1:
             // <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#name-sending-helloretryrequest-2>
+            #[cfg(any(feature = "ech", test))]
             Encoding::EchConfirmation
                 if self
                     .extensions
@@ -1651,9 +1653,10 @@ impl Codec<'_> for ServerHelloPayload {
 }
 
 impl ServerHelloPayload {
-    fn payload_encode(&self, bytes: &mut Vec<u8>, encoding: Encoding) {
+    fn payload_encode(&self, bytes: &mut Vec<u8>, _encoding: Encoding) {
+        #[cfg(any(feature = "ech", test))]
         debug_assert!(
-            !matches!(encoding, Encoding::EchConfirmation),
+            !matches!(_encoding, Encoding::EchConfirmation),
             "we cannot compute an ECH confirmation on a received ServerHello"
         );
 
@@ -3171,8 +3174,10 @@ pub(crate) enum Encoding {
     /// Standard RFC 8446 encoding.
     Standard,
     /// Encoding for ECH confirmation for HRR.
+    #[cfg(any(feature = "ech", test))]
     EchConfirmation,
     /// Encoding for ECH inner client hello.
+    #[cfg(any(feature = "ech", test))]
     EchInnerHello { to_compress: Vec<ExtensionType> },
 }
 

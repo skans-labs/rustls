@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+#[cfg(any(feature = "server-client-auth", test))]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -15,14 +16,21 @@ use crate::common_state::{
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
-use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
+use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::error::InvalidMessage;
 use crate::hash_hs::HandshakeHash;
 use crate::log::{debug, trace, warn};
-use crate::msgs::codec::{Codec, Reader};
+use crate::msgs::codec::Codec;
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::msgs::codec::Reader;
 use crate::msgs::enums::KeyUpdateRequest;
 use crate::msgs::handshake::{
-    CERTIFICATE_MAX_SIZE_LIMIT, CertificateChain, CertificatePayloadTls13, HandshakeMessagePayload,
-    HandshakePayload, NewSessionTicketPayloadTls13,
+    HandshakeMessagePayload, HandshakePayload, NewSessionTicketPayloadTls13,
+};
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::msgs::handshake::{
+    CERTIFICATE_MAX_SIZE_LIMIT, CertificateChain, CertificatePayloadTls13,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -32,25 +40,30 @@ use crate::sync::Arc;
 use crate::tls13::key_schedule::{
     KeyScheduleResumption, KeyScheduleTraffic, KeyScheduleTrafficWithClientFinishedPending,
 };
-use crate::tls13::{
-    Tls13CipherSuite, construct_client_verify_message, construct_server_verify_message,
-};
-use crate::{ConnectionTrafficSecrets, compress, rand, verify};
+use crate::tls13::{Tls13CipherSuite, construct_server_verify_message};
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::tls13::construct_client_verify_message;
+use crate::{ConnectionTrafficSecrets, rand, verify};
+#[cfg(any(feature = "server-client-auth", test))]
+use crate::compress;
 
 mod client_hello {
     use super::*;
     use crate::compress::CertCompressor;
     use crate::crypto::SupportedKxGroup;
     use crate::enums::SignatureScheme;
-    use crate::msgs::base::{Payload, PayloadU8};
+    use crate::msgs::base::Payload;
+    #[cfg(any(feature = "server-client-auth", test))]
+    use crate::msgs::base::PayloadU8;
     use crate::msgs::ccs::ChangeCipherSpecPayload;
     use crate::msgs::enums::{Compression, NamedGroup};
     use crate::msgs::handshake::{
-        CertificatePayloadTls13, CertificateRequestExtensions, CertificateRequestPayloadTls13,
-        ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions, KeyShareEntry, Random,
-        ServerExtensions, ServerExtensionsInput, ServerHelloPayload, ServerTicketRequestHint,
-        SessionId,
+        CertificatePayloadTls13, ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions,
+        KeyShareEntry, Random, ServerExtensions, ServerExtensionsInput, ServerHelloPayload,
+        ServerTicketRequestHint, SessionId,
     };
+    #[cfg(any(feature = "server-client-auth", test))]
+    use crate::msgs::handshake::{CertificateRequestExtensions, CertificateRequestPayloadTls13};
     use crate::server::common::ActiveCertifiedKey;
     use crate::server::hs::PreviousClientHello;
     use crate::sign;
@@ -491,27 +504,42 @@ mod client_hello {
             }
 
             if doing_client_auth {
-                if self
-                    .config
-                    .cert_decompressors
-                    .is_empty()
+                // Without `server-client-auth` the server never requests a client
+                // certificate, so this branch is unreachable. Refuse rather than
+                // continue with an unauthenticated client.
+                #[cfg(not(feature = "server-client-auth"))]
                 {
-                    Ok(Box::new(ExpectCertificate {
-                        config: self.config,
-                        transcript: self.transcript,
-                        suite: self.suite,
-                        key_schedule: key_schedule_traffic,
-                        send_tickets: self.send_tickets,
-                        message_already_in_transcript: false,
-                    }))
-                } else {
-                    Ok(Box::new(ExpectCertificateOrCompressedCertificate {
-                        config: self.config,
-                        transcript: self.transcript,
-                        suite: self.suite,
-                        key_schedule: key_schedule_traffic,
-                        send_tickets: self.send_tickets,
-                    }))
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::InternalError,
+                        Error::General(alloc::string::String::from(
+                            "client authentication not supported in this build",
+                        )),
+                    ));
+                }
+                #[cfg(feature = "server-client-auth")]
+                {
+                    if self
+                        .config
+                        .cert_decompressors
+                        .is_empty()
+                    {
+                        Ok(Box::new(ExpectCertificate {
+                            config: self.config,
+                            transcript: self.transcript,
+                            suite: self.suite,
+                            key_schedule: key_schedule_traffic,
+                            send_tickets: self.send_tickets,
+                            message_already_in_transcript: false,
+                        }))
+                    } else {
+                        Ok(Box::new(ExpectCertificateOrCompressedCertificate {
+                            config: self.config,
+                            transcript: self.transcript,
+                            suite: self.suite,
+                            key_schedule: key_schedule_traffic,
+                            send_tickets: self.send_tickets,
+                        }))
+                    }
                 }
             } else if doing_early_data == EarlyDataDecision::Accepted && !cx.common.is_quic() {
                 // Not used for QUIC: RFC 9001 §8.3: Clients MUST NOT send the EndOfEarlyData
@@ -761,6 +789,18 @@ mod client_hello {
         Ok(early_data)
     }
 
+    // Without `server-client-auth` the server never requests a client
+    // certificate, so no CertificateRequest is ever sent.
+    #[cfg(not(feature = "server-client-auth"))]
+    fn emit_certificate_req_tls13(
+        flight: &mut HandshakeFlightTls13<'_>,
+        config: &ServerConfig,
+    ) -> Result<bool, Error> {
+        let _ = (flight, config);
+        Ok(false)
+    }
+
+    #[cfg(feature = "server-client-auth")]
     fn emit_certificate_req_tls13(
         flight: &mut HandshakeFlightTls13<'_>,
         config: &ServerConfig,
@@ -929,6 +969,7 @@ impl State<ServerConnectionData> for ExpectAndSkipRejectedEarlyData {
     }
 }
 
+#[cfg(feature = "server-client-auth")]
 struct ExpectCertificateOrCompressedCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -937,6 +978,7 @@ struct ExpectCertificateOrCompressedCertificate {
     send_tickets: usize,
 }
 
+#[cfg(feature = "server-client-auth")]
 impl State<ServerConnectionData> for ExpectCertificateOrCompressedCertificate {
     fn handle<'m>(
         self: Box<Self>,
@@ -988,6 +1030,7 @@ impl State<ServerConnectionData> for ExpectCertificateOrCompressedCertificate {
     }
 }
 
+#[cfg(feature = "server-client-auth")]
 struct ExpectCompressedCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -996,6 +1039,7 @@ struct ExpectCompressedCertificate {
     send_tickets: usize,
 }
 
+#[cfg(feature = "server-client-auth")]
 impl State<ServerConnectionData> for ExpectCompressedCertificate {
     fn handle<'m>(
         mut self: Box<Self>,
@@ -1085,6 +1129,7 @@ impl State<ServerConnectionData> for ExpectCompressedCertificate {
     }
 }
 
+#[cfg(feature = "server-client-auth")]
 struct ExpectCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -1094,6 +1139,7 @@ struct ExpectCertificate {
     message_already_in_transcript: bool,
 }
 
+#[cfg(feature = "server-client-auth")]
 impl State<ServerConnectionData> for ExpectCertificate {
     fn handle<'m>(
         mut self: Box<Self>,
@@ -1184,6 +1230,7 @@ impl State<ServerConnectionData> for ExpectCertificate {
     }
 }
 
+#[cfg(feature = "server-client-auth")]
 struct ExpectCertificateVerify {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -1193,6 +1240,7 @@ struct ExpectCertificateVerify {
     send_tickets: usize,
 }
 
+#[cfg(feature = "server-client-auth")]
 impl State<ServerConnectionData> for ExpectCertificateVerify {
     fn handle<'m>(
         mut self: Box<Self>,

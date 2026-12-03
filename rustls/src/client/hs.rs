@@ -8,7 +8,9 @@ use pki_types::ServerName;
 
 #[cfg(feature = "tls12")]
 use super::tls12;
-use super::{ResolvesClientCert, Tls12Resumption};
+use super::Tls12Resumption;
+#[cfg(any(feature = "client-resumption", test))]
+use super::ResolvesClientCert;
 use crate::SupportedCipherSuite;
 #[cfg(feature = "logging")]
 use crate::bs_debug;
@@ -39,6 +41,7 @@ use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleEarly;
+#[cfg(any(feature = "client-resumption", test))]
 use crate::verify::ServerCertVerifier;
 
 pub(super) type NextState<'a> = Box<dyn State<ClientConnectionData> + 'a>;
@@ -453,7 +456,12 @@ fn emit_client_hello_for_retry(
     input.hello.sent_extensions = chp_payload.collect_used();
     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
+    // Without `client-resumption` no binder is ever filled in, so the hello
+    // is never mutated after construction.
+    #[cfg(feature = "client-resumption")]
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
+    #[cfg(not(feature = "client-resumption"))]
+    let chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
 
     let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
         // If we're performing ECH and resuming, then the PSK binder will have been dealt with
@@ -463,6 +471,9 @@ fn emit_client_hello_for_retry(
             .take()
             .map(|schedule| (tls13_session.suite(), schedule)),
 
+        // Without `client-resumption` there is never a session to resume, so no
+        // binder is ever filled in.
+        #[cfg(feature = "client-resumption")]
         // When we're not doing ECH and resuming, then the PSK binder need to be filled in as
         // normal.
         (_, Some(tls13_session)) => Some((
@@ -1110,8 +1121,12 @@ fn process_cert_type_extension(
 }
 
 pub(super) enum ClientSessionValue {
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     Tls13(persist::Tls13ClientSessionValue),
     #[cfg(feature = "tls12")]
+    // Without `client-resumption` no ticket is ever taken from the store, so
+    // the TLS 1.2 value is never built either.
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     Tls12(persist::Tls12ClientSessionValue),
 }
 
@@ -1121,6 +1136,12 @@ impl ClientSessionValue {
         config: &ClientConfig,
         cx: &mut ClientContext<'_>,
     ) -> Option<persist::Retrieved<Self>> {
+        // Without `client-resumption` the client never resumes: no ticket is
+        // ever taken from the store, so the handshake below always offers no
+        // PSK.
+        #[cfg(not(feature = "client-resumption"))]
+        let _ = (server_name, config, cx);
+        #[cfg(feature = "client-resumption")]
         let found = config
             .resumption
             .store
@@ -1159,6 +1180,7 @@ impl ClientSessionValue {
                 None
             });
 
+        #[cfg(feature = "client-resumption")]
         if let Some(resuming) = &found {
             if cx.common.is_quic() {
                 cx.common.quic.params = resuming
@@ -1166,6 +1188,8 @@ impl ClientSessionValue {
                     .map(|v| v.quic_params());
             }
         }
+        #[cfg(not(feature = "client-resumption"))]
+        let found: Option<persist::Retrieved<Self>> = None;
 
         found
     }
@@ -1186,6 +1210,7 @@ impl ClientSessionValue {
         }
     }
 
+    #[cfg(any(feature = "client-resumption", test))]
     fn compatible_config(
         self,
         server_cert_verifier: &Arc<dyn ServerCertVerifier>,

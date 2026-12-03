@@ -1,6 +1,8 @@
 //! The single place where we generate random material for our own use.
 
+#[cfg(any(feature = "server-resumption", test))]
 use alloc::vec;
+#[cfg(any(feature = "server-resumption", test))]
 use alloc::vec::Vec;
 
 use crate::crypto::SecureRandom;

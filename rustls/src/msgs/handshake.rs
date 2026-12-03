@@ -2793,6 +2793,11 @@ impl<'a> HandshakeMessagePayload<'a> {
             .map(|_| Self(payload))
     }
 
+    #[cfg(any(
+        feature = "client-resumption",
+        feature = "server-resumption",
+        test
+    ))]
     pub(crate) fn encoding_for_binder_signing(&self) -> Vec<u8> {
         let mut ret = self.get_encoding();
         let ret_len = ret
@@ -2802,6 +2807,11 @@ impl<'a> HandshakeMessagePayload<'a> {
         ret
     }
 
+    #[cfg(any(
+        feature = "client-resumption",
+        feature = "server-resumption",
+        test
+    ))]
     pub(crate) fn total_binder_length(&self) -> usize {
         match &self.0 {
             HandshakePayload::ClientHello(ch) => match &ch.preshared_key_offer {

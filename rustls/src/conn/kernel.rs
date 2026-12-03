@@ -250,8 +250,12 @@ pub(crate) trait KernelState: Send + Sync {
 }
 
 pub(crate) struct KernelContext<'a> {
+    // Without `client-resumption` received tickets are accepted and ignored,
+    // so these ticket-path inputs go unread.
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     pub(crate) peer_certificates: Option<&'a CertificateChain<'static>>,
     pub(crate) protocol: Protocol,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     pub(crate) quic: &'a Quic,
 }
 

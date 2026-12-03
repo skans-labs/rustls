@@ -7,6 +7,7 @@ use pki_types::{DnsName, EchConfigListBytes, ServerName};
 use subtle::ConstantTimeEq;
 
 use crate::CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV;
+#[cfg(any(feature = "client-resumption", test))]
 use crate::client::tls13;
 use crate::crypto::SecureRandom;
 use crate::crypto::hash::Hash;
@@ -684,7 +685,12 @@ impl EchState {
         // always have the ECH cover name in SNI).
         self.sent_extensions = inner_hello.collect_used();
 
+        // Without `client-resumption` there is never a session to resume, so the
+        // inner hello never carries a binder.
+        #[cfg(not(feature = "client-resumption"))]
+        let _ = resuming;
         // If we're resuming, we need to update the PSK binder in the inner hello.
+        #[cfg(feature = "client-resumption")]
         if let Some(resuming) = resuming.as_ref() {
             let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(inner_hello));
 

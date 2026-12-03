@@ -31,9 +31,11 @@ use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
 use crate::msgs::handshake::{
     CertificatePayloadTls13, ClientExtensions, EchConfigPayload, HandshakeMessagePayload,
-    HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13, PresharedKeyBinder,
-    PresharedKeyIdentity, PresharedKeyOffer, ServerExtensions, ServerHelloPayload,
+    HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13, PresharedKeyIdentity,
+    PresharedKeyOffer, ServerExtensions, ServerHelloPayload,
 };
+#[cfg(any(feature = "client-resumption", test))]
+use crate::msgs::handshake::PresharedKeyBinder;
 #[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::handshake::CERTIFICATE_MAX_SIZE_LIMIT;
 use crate::msgs::message::{Message, MessagePayload};
@@ -331,6 +333,7 @@ pub(super) fn initial_key_share(
 
 /// This implements the horrifying TLS1.3 hack where PSK binders have a
 /// data dependency on the message they are contained within.
+#[cfg(feature = "client-resumption")]
 pub(super) fn fill_in_psk_binder(
     resuming: &persist::Tls13ClientSessionValue,
     transcript: &HandshakeHashBuffer,
@@ -1554,10 +1557,16 @@ impl State<ClientConnectionData> for ExpectFinished {
 // and application data.
 struct ExpectTraffic {
     config: Arc<ClientConfig>,
+    // Without `client-resumption` received tickets are ignored, so these are
+    // only used to build the ignored ticket value.
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     session_storage: Arc<dyn ClientSessionStore>,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     server_name: ServerName<'static>,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     suite: &'static Tls13CipherSuite,
     key_schedule: KeyScheduleTraffic,
+    #[cfg_attr(not(feature = "client-resumption"), allow(dead_code))]
     resumption: KeyScheduleResumption,
     _cert_verified: verify::ServerCertVerified,
     _sig_verified: verify::HandshakeSignatureValid,
@@ -1565,6 +1574,27 @@ struct ExpectTraffic {
 }
 
 impl ExpectTraffic {
+    // Without `client-resumption` a received ticket is accepted and ignored:
+    // no response is sent for NewSessionTicket either way. The clock and QUIC
+    // shape checks stay, so the same failures still fail.
+    #[cfg(not(feature = "client-resumption"))]
+    fn handle_new_ticket_impl(
+        &mut self,
+        cx: &mut KernelContext<'_>,
+        nst: &NewSessionTicketPayloadTls13,
+    ) -> Result<(), Error> {
+        self.config.current_time()?;
+        if cx.is_quic() {
+            if let Some(sz) = nst.extensions.max_early_data_size {
+                if sz != 0 && sz != 0xffff_ffff {
+                    return Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "client-resumption")]
     fn handle_new_ticket_impl(
         &mut self,
         cx: &mut KernelContext<'_>,

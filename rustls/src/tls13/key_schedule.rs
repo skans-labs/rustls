@@ -76,6 +76,11 @@ impl KeyScheduleEarly {
         }
     }
 
+    #[cfg(any(
+        feature = "client-resumption",
+        feature = "server-resumption",
+        test
+    ))]
     pub(crate) fn resumption_psk_binder_key_and_sign_verify_data(
         &self,
         hs_hash: &hash::Output,
@@ -613,11 +618,24 @@ impl KeyScheduleTraffic {
 }
 
 pub(crate) struct KeyScheduleResumption {
+    #[cfg_attr(
+        not(any(feature = "client-resumption", feature = "server-resumption")),
+        allow(dead_code)
+    )]
     ks: KeyScheduleSuite,
+    #[cfg_attr(
+        not(any(feature = "client-resumption", feature = "server-resumption")),
+        allow(dead_code)
+    )]
     resumption_master_secret: OkmBlock,
 }
 
 impl KeyScheduleResumption {
+    #[cfg(any(
+        feature = "client-resumption",
+        feature = "server-resumption",
+        test
+    ))]
     pub(crate) fn derive_ticket_psk(&self, nonce: &[u8]) -> OkmBlock {
         self.ks
             .derive_ticket_psk(&self.resumption_master_secret, nonce)
@@ -818,6 +836,11 @@ impl KeyScheduleSuite {
 
     /// Derive the PSK to use given a resumption_master_secret and
     /// ticket_nonce.
+    #[cfg(any(
+        feature = "client-resumption",
+        feature = "server-resumption",
+        test
+    ))]
     fn derive_ticket_psk(&self, rms: &OkmBlock, nonce: &[u8]) -> OkmBlock {
         let expander = self
             .suite
@@ -989,6 +1012,10 @@ where
 /// The kinds of secret we can extract from `KeySchedule`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SecretKind {
+    #[cfg_attr(
+        not(any(feature = "client-resumption", feature = "server-resumption")),
+        allow(dead_code)
+    )]
     ResumptionPskBinderKey,
     ClientEarlyTrafficSecret,
     ClientHandshakeTrafficSecret,

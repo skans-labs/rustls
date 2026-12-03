@@ -1,5 +1,11 @@
 use alloc::vec::Vec;
-use core::{cmp, fmt};
+use core::fmt;
+#[cfg(any(
+    feature = "client-resumption",
+    feature = "tls12",
+    test
+))]
+use core::cmp;
 
 use pki_types::{DnsName, UnixTime};
 use zeroize::Zeroizing;
@@ -30,6 +36,7 @@ pub(crate) struct Retrieved<T> {
 }
 
 impl<T> Retrieved<T> {
+    #[cfg(any(feature = "client-resumption", test))]
     pub(crate) fn new(value: T, retrieved_at: UnixTime) -> Self {
         Self {
             value,
@@ -60,6 +67,7 @@ impl Retrieved<&Tls13ClientSessionValue> {
 }
 
 impl<T: core::ops::Deref<Target = ClientSessionCommon>> Retrieved<T> {
+    #[cfg(any(feature = "client-resumption", test))]
     pub(crate) fn has_expired(&self) -> bool {
         let common = &*self.value;
         common.lifetime_secs != 0
@@ -87,6 +95,7 @@ pub struct Tls13ClientSessionValue {
 }
 
 impl Tls13ClientSessionValue {
+    #[cfg(any(feature = "client-resumption", test))]
     pub(crate) fn new(
         suite: &'static Tls13CipherSuite,
         ticket: Arc<PayloadU16>,
@@ -247,6 +256,10 @@ impl core::ops::Deref for Tls12ClientSessionValue {
 #[derive(Clone)]
 pub struct ClientSessionCommon {
     ticket: Arc<PayloadU16>,
+    #[cfg_attr(
+        not(any(feature = "client-resumption", feature = "tls12")),
+        allow(dead_code)
+    )]
     secret: Zeroizing<PayloadU8>,
     epoch: u64,
     lifetime_secs: u32,
@@ -256,6 +269,7 @@ pub struct ClientSessionCommon {
 }
 
 impl ClientSessionCommon {
+    #[cfg(any(feature = "client-resumption", feature = "tls12", test))]
     fn new(
         ticket: Arc<PayloadU16>,
         secret: &[u8],
@@ -276,6 +290,7 @@ impl ClientSessionCommon {
         }
     }
 
+    #[cfg(any(feature = "client-resumption", test))]
     pub(crate) fn compatible_config(
         &self,
         server_cert_verifier: &Arc<dyn ServerCertVerifier>,
@@ -306,6 +321,7 @@ impl ClientSessionCommon {
         &self.server_cert_chain
     }
 
+    #[cfg(any(feature = "client-resumption", feature = "tls12", test))]
     pub(crate) fn secret(&self) -> &[u8] {
         self.secret.0.as_ref()
     }
@@ -337,6 +353,7 @@ impl fmt::Debug for ClientSessionCommon {
     }
 }
 
+#[cfg(any(feature = "client-resumption", feature = "tls12", test))]
 static MAX_TICKET_LIFETIME: u32 = 7 * 24 * 60 * 60;
 
 /// This is the maximum allowed skew between server and client clocks, over

@@ -92,6 +92,7 @@ pub(crate) struct HandshakeHash {
 impl HandshakeHash {
     /// We decided not to do client auth after all, so discard
     /// the transcript.
+    #[cfg(any(feature = "server-client-auth", feature = "tls12", test))]
     pub(crate) fn abandon_client_auth(&mut self) {
         self.client_auth = None;
     }

@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use crate::crypto::SecureRandom;
 
 /// Make a [`Vec<u8>`] of the given size containing random material.
+#[cfg(any(feature = "server-resumption", test))]
 pub(crate) fn random_vec(
     secure_random: &dyn SecureRandom,
     len: usize,
@@ -16,6 +17,7 @@ pub(crate) fn random_vec(
 }
 
 /// Return a uniformly random [`u32`].
+#[cfg(any(feature = "server-resumption", test))]
 pub(crate) fn random_u32(secure_random: &dyn SecureRandom) -> Result<u32, GetRandomFailed> {
     let mut buf = [0u8; 4];
     secure_random.fill(&mut buf)?;

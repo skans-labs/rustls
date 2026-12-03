@@ -6,12 +6,18 @@ use zeroize::Zeroizing;
 
 use crate::client::ResolvesClientCert;
 use crate::enums::{CipherSuite, ProtocolVersion};
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::error::InvalidMessage;
-use crate::msgs::base::{MaybeEmpty, PayloadU8, PayloadU16};
+use crate::msgs::base::{PayloadU8, PayloadU16};
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
+use crate::msgs::base::MaybeEmpty;
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::msgs::codec::{Codec, Reader};
 #[cfg(feature = "tls12")]
 use crate::msgs::handshake::SessionId;
-use crate::msgs::handshake::{CertificateChain, ProtocolName};
+use crate::msgs::handshake::CertificateChain;
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
+use crate::msgs::handshake::ProtocolName;
 use crate::sync::{Arc, Weak};
 #[cfg(feature = "tls12")]
 use crate::tls12::Tls12CipherSuite;
@@ -337,6 +343,7 @@ static MAX_TICKET_LIFETIME: u32 = 7 * 24 * 60 * 60;
 /// the maximum ticket lifetime period.  This encompasses TCP retransmission
 /// times in case packet loss occurs when the client sends the ClientHello
 /// or receives the NewSessionTicket, _and_ actual clock skew over this period.
+#[cfg(feature = "server-resumption")]
 static MAX_FRESHNESS_SKEW_MS: u32 = 60 * 1000;
 
 // --- Server types ---
@@ -384,6 +391,7 @@ impl fmt::Debug for ServerSessionValue {
     }
 }
 
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 impl Codec<'_> for ServerSessionValue {
     fn encode(&self, bytes: &mut Vec<u8>) {
         if let Some(sni) = &self.sni {
@@ -466,6 +474,7 @@ impl Codec<'_> for ServerSessionValue {
 }
 
 impl ServerSessionValue {
+    #[cfg(any(feature = "server-resumption", feature = "tls12", test))]
     pub(crate) fn new(
         sni: Option<&DnsName<'_>>,
         v: ProtocolVersion,
@@ -497,6 +506,7 @@ impl ServerSessionValue {
         self.extended_ms = true;
     }
 
+    #[cfg(feature = "server-resumption")]
     pub(crate) fn set_freshness(
         mut self,
         obfuscated_client_age_ms: u32,

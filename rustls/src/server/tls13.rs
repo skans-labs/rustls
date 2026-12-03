@@ -4,7 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub(super) use client_hello::CompleteClientHelloHandling;
-use pki_types::{CertificateDer, UnixTime};
+use pki_types::CertificateDer;
+#[cfg(any(feature = "server-resumption", test))]
+use pki_types::UnixTime;
 use subtle::ConstantTimeEq;
 
 use super::hs::{self, HandshakeHashOrBuffer, ServerContext};
@@ -20,7 +22,10 @@ use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 #[cfg(any(feature = "server-client-auth", test))]
 use crate::error::InvalidMessage;
 use crate::hash_hs::HandshakeHash;
-use crate::log::{debug, trace, warn};
+use crate::log::{debug, trace};
+#[cfg(any(feature = "server-resumption", test))]
+use crate::log::warn;
+#[cfg(any(feature = "server-client-auth", feature = "server-resumption", test))]
 use crate::msgs::codec::Codec;
 #[cfg(any(feature = "server-client-auth", test))]
 use crate::msgs::codec::Reader;
@@ -43,7 +48,9 @@ use crate::tls13::key_schedule::{
 use crate::tls13::{Tls13CipherSuite, construct_server_verify_message};
 #[cfg(any(feature = "server-client-auth", test))]
 use crate::tls13::construct_client_verify_message;
-use crate::{ConnectionTrafficSecrets, rand, verify};
+use crate::{ConnectionTrafficSecrets, verify};
+#[cfg(any(feature = "server-resumption", test))]
+use crate::rand;
 #[cfg(any(feature = "server-client-auth", test))]
 use crate::compress;
 
@@ -60,8 +67,10 @@ mod client_hello {
     use crate::msgs::handshake::{
         CertificatePayloadTls13, ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions,
         KeyShareEntry, Random, ServerExtensions, ServerExtensionsInput, ServerHelloPayload,
-        ServerTicketRequestHint, SessionId,
+        SessionId,
     };
+    #[cfg(any(feature = "server-resumption", test))]
+    use crate::msgs::handshake::ServerTicketRequestHint;
     #[cfg(any(feature = "server-client-auth", test))]
     use crate::msgs::handshake::{CertificateRequestExtensions, CertificateRequestPayloadTls13};
     use crate::server::common::ActiveCertifiedKey;
@@ -105,6 +114,7 @@ mod client_hello {
     }
 
     impl CompleteClientHelloHandling {
+        #[cfg(feature = "server-resumption")]
         fn check_binder(
             &self,
             suite: &'static Tls13CipherSuite,
@@ -131,6 +141,7 @@ mod client_hello {
             ConstantTimeEq::ct_eq(real_binder.as_ref(), binder).into()
         }
 
+        #[cfg(feature = "server-resumption")]
         fn attempt_tls13_ticket_decryption(
             &mut self,
             ticket: &[u8],
@@ -292,7 +303,7 @@ mod client_hello {
             };
 
             let mut chosen_psk_index = None;
-            let mut resumedata = None;
+            let mut resumedata: Option<persist::ServerSessionValue> = None;
 
             if let Some(psk_offer) = &client_hello.preshared_key_offer {
                 // "A client MUST provide a "psk_key_exchange_modes" extension if it
@@ -323,37 +334,49 @@ mod client_hello {
                     ));
                 }
 
-                let now = self.config.current_time()?;
+                let _now = self.config.current_time()?;
 
                 for (i, psk_id) in psk_offer.identities.iter().enumerate() {
-                    let maybe_resume_data = self
-                        .attempt_tls13_ticket_decryption(&psk_id.identity.0)
-                        .map(|resumedata| {
-                            resumedata.set_freshness(psk_id.obfuscated_ticket_age, now)
-                        })
-                        .filter(|resumedata| {
-                            hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
-                        });
-
-                    let Some(resume) = maybe_resume_data else {
+                    // Without `server-resumption` every offered PSK is ignored
+                    // (after the shape checks above) and the handshake continues
+                    // without resumption, exactly as when no ticket decrypts.
+                    #[cfg(not(feature = "server-resumption"))]
+                    {
+                        let _ = (i, psk_id);
                         continue;
-                    };
-
-                    if !self.check_binder(
-                        self.suite,
-                        chm,
-                        &resume.master_secret.0,
-                        psk_offer.binders[i].as_ref(),
-                    ) {
-                        return Err(cx.common.send_fatal_alert(
-                            AlertDescription::DecryptError,
-                            PeerMisbehaved::IncorrectBinder,
-                        ));
                     }
 
-                    chosen_psk_index = Some(i);
-                    resumedata = Some(resume);
-                    break;
+                    #[cfg(feature = "server-resumption")]
+                    {
+                        let maybe_resume_data = self
+                            .attempt_tls13_ticket_decryption(&psk_id.identity.0)
+                            .map(|resumedata| {
+                                resumedata.set_freshness(psk_id.obfuscated_ticket_age, _now)
+                            })
+                            .filter(|resumedata| {
+                                hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
+                            });
+
+                        let Some(resume) = maybe_resume_data else {
+                            continue;
+                        };
+
+                        if !self.check_binder(
+                            self.suite,
+                            chm,
+                            &resume.master_secret.0,
+                            psk_offer.binders[i].as_ref(),
+                        ) {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::DecryptError,
+                                PeerMisbehaved::IncorrectBinder,
+                            ));
+                        }
+
+                        chosen_psk_index = Some(i);
+                        resumedata = Some(resume);
+                        break;
+                    }
                 }
             }
 
@@ -761,6 +784,8 @@ mod client_hello {
         config: &ServerConfig,
         send_tickets: usize,
     ) -> Result<EarlyDataDecision, Error> {
+        #[cfg(not(feature = "server-resumption"))]
+        let _ = send_tickets;
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(
             config,
@@ -770,6 +795,10 @@ mod client_hello {
             resuming.map(|(_, session)| session),
         )?;
 
+        // Without `server-resumption` no tickets are ever sent, so there is no
+        // count to echo. (Mani also sets `max_tls13_tickets` to 0, which already
+        // skips this.)
+        #[cfg(feature = "server-resumption")]
         // RFC 9149: echo the expected ticket count if the client sent the extension.
         if hello.ticket_request.is_some() && config.max_tls13_tickets > 0 {
             ep.extensions.ticket_request = Some(ServerTicketRequestHint {
@@ -1353,6 +1382,7 @@ impl State<ServerConnectionData> for ExpectEarlyData {
 }
 
 // --- Process client's Finished ---
+#[cfg(feature = "server-resumption")]
 fn get_server_session_value(
     suite: &'static Tls13CipherSuite,
     resumption: &KeyScheduleResumption,
@@ -1387,6 +1417,22 @@ struct ExpectFinished {
 }
 
 impl ExpectFinished {
+    // Without `server-resumption` the server never issues tickets: the send
+    // loop below still runs zero times for Mani, and any configured count is
+    // ignored.
+    #[cfg(not(feature = "server-resumption"))]
+    fn emit_ticket(
+        flight: &mut HandshakeFlightTls13<'_>,
+        suite: &'static Tls13CipherSuite,
+        cx: &ServerContext<'_>,
+        resumption: &KeyScheduleResumption,
+        config: &ServerConfig,
+    ) -> Result<(), Error> {
+        let _ = (flight, suite, cx, resumption, config);
+        Ok(())
+    }
+
+    #[cfg(feature = "server-resumption")]
     fn emit_ticket(
         flight: &mut HandshakeFlightTls13<'_>,
         suite: &'static Tls13CipherSuite,

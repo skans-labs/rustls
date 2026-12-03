@@ -2,6 +2,7 @@ use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+#[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use pki_types::DnsName;
 
 use super::server_conn::ServerConnectionData;
@@ -36,6 +37,7 @@ pub(super) type NextState<'a> = Box<dyn State<ServerConnectionData> + 'a>;
 pub(super) type NextStateOrError<'a> = Result<NextState<'a>, Error>;
 pub(super) type ServerContext<'a> = crate::common_state::Context<'a, ServerConnectionData>;
 
+#[cfg(any(feature = "server-resumption", feature = "tls12"))]
 pub(super) fn can_resume(
     suite: SupportedCipherSuite,
     sni: &Option<DnsName<'_>>,

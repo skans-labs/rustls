@@ -2434,6 +2434,7 @@ pub(crate) struct NewSessionTicketPayloadTls13 {
 }
 
 impl NewSessionTicketPayloadTls13 {
+    #[cfg(any(feature = "server-resumption", test))]
     pub(crate) fn new(lifetime: u32, age_add: u32, nonce: Vec<u8>, ticket: Vec<u8>) -> Self {
         Self {
             lifetime,

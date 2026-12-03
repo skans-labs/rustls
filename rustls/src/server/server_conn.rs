@@ -1254,6 +1254,7 @@ impl ConnectionCore<ServerConnectionData> {
 pub struct ServerConnectionData {
     pub(super) sni: Option<DnsName<'static>>,
     pub(super) received_resumption_data: Option<Vec<u8>>,
+    #[cfg_attr(not(feature = "server-resumption"), allow(dead_code))]
     pub(super) resumption_data: Vec<u8>,
     pub(super) early_data: EarlyDataState,
 }

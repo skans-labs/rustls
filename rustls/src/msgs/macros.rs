@@ -159,9 +159,7 @@ macro_rules! extension_struct {
                 r: &mut Reader<'a>,
                 mut unknown: impl FnMut(ExtensionType) -> Result<(), InvalidMessage>,
             ) -> Result<ExtensionType, InvalidMessage> {
-                let typ = ExtensionType::read(r)?;
-                let len = usize::from(u16::read(r)?);
-                let mut ext_body = r.sub(len)?;
+                let (typ, mut ext_body) = read_extension(r)?;
                 match self.read_extension_body(typ, &mut ext_body)? {
                     true => ext_body.expect_empty(stringify!($struct_name))?,
                     false => unknown(typ)?,
@@ -180,9 +178,13 @@ macro_rules! extension_struct {
                 typ: ExtensionType,
                 r: &mut Reader<'a>,
             ) -> Result<bool, InvalidMessage> {
+                if self.contains(typ) {
+                    return Err(InvalidMessage::DuplicateExtension(u16::from(typ)));
+                }
+
                 match typ {
                    $(
-                      $item_id => Self::read_once(r, $item_id, &mut self.$item_slot)?,
+                      $item_id => self.$item_slot = Some(<$item_ty as Codec<'a>>::read(r)?),
                    )*
 
                    // read and ignore unhandled extensions
@@ -193,18 +195,6 @@ macro_rules! extension_struct {
                 }
 
                 Ok(true)
-            }
-
-            /// Decode `r` as `T` into `out`, only if `out` is `None`.
-            fn read_once<T>(r: &mut Reader<'a>, id: ExtensionType, out: &mut Option<T>) -> Result<(), InvalidMessage>
-            where T: Codec<'a>,
-            {
-                if let Some(_) = out {
-                    return Err(InvalidMessage::DuplicateExtension(u16::from(id)));
-                }
-
-                *out = Some(T::read(r)?);
-                Ok(())
             }
 
             /// Encode one extension body for `typ` into `output`.
@@ -220,8 +210,7 @@ macro_rules! extension_struct {
                 match typ {
                     $(
                         $item_id => if let Some(item) = &self.$item_slot {
-                            typ.encode(output);
-                            item.encode(LengthPrefixedBuffer::new(ListLength::U16, output).buf);
+                            item.encode(encode_extension_header(typ, output).buf);
                         },
 
                     )*
@@ -296,6 +285,7 @@ macro_rules! extension_struct {
                 false
             }
 
+            #[inline(never)]
             fn contains(&self, e: ExtensionType) -> bool {
                 match e {
                     $(

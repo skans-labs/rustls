@@ -868,6 +868,19 @@ impl Codec<'_> for ServerTicketRequestHint {
     }
 }
 
+#[inline(never)]
+fn read_extension<'a>(r: &mut Reader<'a>) -> Result<(ExtensionType, Reader<'a>), InvalidMessage> {
+    let typ = ExtensionType::read(r)?;
+    let len = usize::from(u16::read(r)?);
+    Ok((typ, r.sub(len)?))
+}
+
+#[inline(never)]
+fn encode_extension_header(typ: ExtensionType, output: &mut Vec<u8>) -> LengthPrefixedBuffer<'_> {
+    typ.encode(output);
+    LengthPrefixedBuffer::new(ListLength::U16, output)
+}
+
 extension_struct! {
     /// A representation of extensions present in a `ClientHello` message
     ///

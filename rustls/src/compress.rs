@@ -40,9 +40,14 @@ use core::fmt::Debug;
 use std::sync::Mutex;
 
 use crate::enums::CertificateCompressionAlgorithm;
+#[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::base::{Payload, PayloadU24};
+#[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::codec::Codec;
-use crate::msgs::handshake::{CertificatePayloadTls13, CompressedCertificatePayload};
+use crate::msgs::handshake::CompressedCertificatePayload;
+#[cfg(any(feature = "compressed-cert", test))]
+use crate::msgs::handshake::CertificatePayloadTls13;
+#[cfg(any(feature = "compressed-cert", feature = "std", test))]
 use crate::sync::Arc;
 
 /// Returns the supported `CertDecompressor` implementations enabled
@@ -310,6 +315,8 @@ pub enum CompressionCache {
 ///
 /// You cannot make one of these directly. Use [`CompressionCache::new`].
 #[cfg(feature = "std")]
+// Without `compressed-cert` nothing is ever cached, so the innards go unread.
+#[cfg_attr(not(any(feature = "compressed-cert", test)), allow(dead_code))]
 #[derive(Debug)]
 pub struct CompressionCacheInner {
     /// Maximum size of underlying storage.
@@ -341,6 +348,7 @@ impl CompressionCache {
     ///
     /// `compressor` is the compression function we have negotiated.
     /// `original` is the uncompressed certificate message.
+    #[cfg(any(feature = "compressed-cert", test))]
     pub(crate) fn compression_for(
         &self,
         compressor: &dyn CertCompressor,
@@ -354,7 +362,7 @@ impl CompressionCache {
         }
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", any(feature = "compressed-cert", test)))]
     fn compression_for_impl(
         &self,
         compressor: &dyn CertCompressor,
@@ -413,6 +421,7 @@ impl CompressionCache {
     }
 
     /// Compress `original` using `compressor` at `Interactive` level.
+    #[cfg(any(feature = "compressed-cert", test))]
     fn uncached_compression(
         compressor: &dyn CertCompressor,
         original: &CertificatePayloadTls13<'_>,
@@ -453,6 +462,8 @@ impl Default for CompressionCache {
 
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[derive(Debug)]
+// Without `compressed-cert` no entry is ever built or probed.
+#[cfg_attr(not(any(feature = "compressed-cert", test)), allow(dead_code))]
 pub(crate) struct CompressionCacheEntry {
     // cache key is algorithm + original:
     algorithm: CertificateCompressionAlgorithm,
@@ -463,6 +474,7 @@ pub(crate) struct CompressionCacheEntry {
 }
 
 impl CompressionCacheEntry {
+    #[cfg(any(feature = "compressed-cert", test))]
     pub(crate) fn compressed_cert_payload(&self) -> CompressedCertificatePayload<'_> {
         self.compressed.as_borrowed()
     }

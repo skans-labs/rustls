@@ -177,6 +177,9 @@ mod client_hello {
                 ));
             }
 
+            // Without `compressed-cert` the server never compresses its
+            // certificate, even when the client offers decompression.
+            #[cfg(feature = "compressed-cert")]
             let cert_compressor = client_hello
                 .certificate_compression_algorithms
                 .as_ref()
@@ -188,6 +191,8 @@ mod client_hello {
                         .iter()
                         .find(|compressor| offered.contains(&compressor.algorithm()))
                         .cloned());
+            #[cfg(not(feature = "compressed-cert"))]
+            let cert_compressor: Option<&'static dyn CertCompressor> = None;
 
             let early_data_requested = client_hello
                 .early_data_request
@@ -419,6 +424,9 @@ mod client_hello {
             let doing_client_auth = if full_handshake {
                 let client_auth = emit_certificate_req_tls13(&mut flight, &self.config)?;
 
+                // Without `compressed-cert` the certificate is always
+                // sent uncompressed.
+                #[cfg(feature = "compressed-cert")]
                 if let Some(compressor) = cert_compressor {
                     emit_compressed_certificate_tls13(
                         &mut flight,
@@ -428,6 +436,11 @@ mod client_hello {
                         compressor,
                     );
                 } else {
+                    emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
+                }
+                #[cfg(not(feature = "compressed-cert"))]
+                {
+                    let _ = cert_compressor;
                     emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
                 }
                 emit_certificate_verify_tls13(
@@ -800,6 +813,7 @@ mod client_hello {
         flight.add(cert);
     }
 
+    #[cfg(feature = "compressed-cert")]
     fn emit_compressed_certificate_tls13(
         flight: &mut HandshakeFlightTls13<'_>,
         config: &ServerConfig,

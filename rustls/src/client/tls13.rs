@@ -26,14 +26,16 @@ use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
 use crate::log::{debug, trace, warn};
 use crate::msgs::base::{Payload, PayloadU8};
 use crate::msgs::ccs::ChangeCipherSpecPayload;
+#[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
 use crate::msgs::handshake::{
-    CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13, ClientExtensions, EchConfigPayload,
-    HandshakeMessagePayload, HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13,
-    PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer, ServerExtensions,
-    ServerHelloPayload,
+    CertificatePayloadTls13, ClientExtensions, EchConfigPayload, HandshakeMessagePayload,
+    HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13, PresharedKeyBinder,
+    PresharedKeyIdentity, PresharedKeyOffer, ServerExtensions, ServerHelloPayload,
 };
+#[cfg(any(feature = "compressed-cert", test))]
+use crate::msgs::handshake::CERTIFICATE_MAX_SIZE_LIMIT;
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist::{self, Retrieved};
 use crate::sign::{CertifiedKey, Signer};
@@ -603,8 +605,37 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                     .handshake_kind
                     .get_or_insert(HandshakeKind::Full);
 
-                Ok(if self.hello.offered_cert_compression {
-                    Box::new(ExpectCertificateOrCompressedCertificateOrCertReq {
+                // Without `compressed-cert` the client never offers compression,
+                // so the plain state is the only reachable one.
+                #[cfg(feature = "compressed-cert")]
+                {
+                    Ok(if self.hello.offered_cert_compression {
+                        Box::new(ExpectCertificateOrCompressedCertificateOrCertReq {
+                            config: self.config,
+                            server_name: self.server_name,
+                            randoms: self.randoms,
+                            suite: self.suite,
+                            transcript: self.transcript,
+                            key_schedule: self.key_schedule,
+                            kx_group: self.kx_group,
+                            ech_retry_configs,
+                        })
+                    } else {
+                        Box::new(ExpectCertificateOrCertReq {
+                            config: self.config,
+                            server_name: self.server_name,
+                            randoms: self.randoms,
+                            suite: self.suite,
+                            transcript: self.transcript,
+                            key_schedule: self.key_schedule,
+                            kx_group: self.kx_group,
+                            ech_retry_configs,
+                        })
+                    })
+                }
+                #[cfg(not(feature = "compressed-cert"))]
+                {
+                    Ok(Box::new(ExpectCertificateOrCertReq {
                         config: self.config,
                         server_name: self.server_name,
                         randoms: self.randoms,
@@ -613,19 +644,8 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                         key_schedule: self.key_schedule,
                         kx_group: self.kx_group,
                         ech_retry_configs,
-                    })
-                } else {
-                    Box::new(ExpectCertificateOrCertReq {
-                        config: self.config,
-                        server_name: self.server_name,
-                        randoms: self.randoms,
-                        suite: self.suite,
-                        transcript: self.transcript,
-                        key_schedule: self.key_schedule,
-                        kx_group: self.kx_group,
-                        ech_retry_configs,
-                    })
-                })
+                    }))
+                }
             }
         }
     }
@@ -635,6 +655,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
     }
 }
 
+#[cfg(feature = "compressed-cert")]
 struct ExpectCertificateOrCompressedCertificateOrCertReq {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
@@ -646,6 +667,7 @@ struct ExpectCertificateOrCompressedCertificateOrCertReq {
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
 
+#[cfg(feature = "compressed-cert")]
 impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificateOrCertReq {
     fn handle<'m>(
         self: Box<Self>,
@@ -719,6 +741,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificateOrC
     }
 }
 
+#[cfg(feature = "compressed-cert")]
 struct ExpectCertificateOrCompressedCertificate {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
@@ -731,6 +754,7 @@ struct ExpectCertificateOrCompressedCertificate {
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
 
+#[cfg(feature = "compressed-cert")]
 impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificate {
     fn handle<'m>(
         self: Box<Self>,
@@ -867,6 +891,7 @@ struct ExpectCertificateRequest {
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
     kx_group: NamedGroup,
+    #[cfg_attr(not(feature = "compressed-cert"), allow(dead_code))]
     offered_cert_compression: bool,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
@@ -917,6 +942,9 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             ));
         }
 
+        // Without `compressed-cert` the client never compresses its certificate,
+        // even when the server offers decompression.
+        #[cfg(feature = "compressed-cert")]
         let compat_compressor = certreq
             .extensions
             .certificate_compression_algorithms
@@ -928,6 +956,8 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
                     .find(|compressor| offered.contains(&compressor.algorithm()))
             })
             .cloned();
+        #[cfg(not(feature = "compressed-cert"))]
+        let compat_compressor: Option<&'static dyn compress::CertCompressor> = None;
 
         let client_auth = ClientAuthDetails::resolve(
             self.config
@@ -942,20 +972,39 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             compat_compressor,
         );
 
-        Ok(if self.offered_cert_compression {
-            Box::new(ExpectCertificateOrCompressedCertificate {
-                config: self.config,
-                server_name: self.server_name,
-                randoms: self.randoms,
-                suite: self.suite,
-                transcript: self.transcript,
-                key_schedule: self.key_schedule,
-                kx_group: self.kx_group,
-                client_auth: Some(client_auth),
-                ech_retry_configs: self.ech_retry_configs,
+        // Without `compressed-cert` the prior state is always the plain one.
+        #[cfg(feature = "compressed-cert")]
+        {
+            Ok(if self.offered_cert_compression {
+                Box::new(ExpectCertificateOrCompressedCertificate {
+                    config: self.config,
+                    server_name: self.server_name,
+                    randoms: self.randoms,
+                    suite: self.suite,
+                    transcript: self.transcript,
+                    key_schedule: self.key_schedule,
+                    kx_group: self.kx_group,
+                    client_auth: Some(client_auth),
+                    ech_retry_configs: self.ech_retry_configs,
+                })
+            } else {
+                Box::new(ExpectCertificate {
+                    config: self.config,
+                    server_name: self.server_name,
+                    randoms: self.randoms,
+                    suite: self.suite,
+                    transcript: self.transcript,
+                    key_schedule: self.key_schedule,
+                    kx_group: self.kx_group,
+                    client_auth: Some(client_auth),
+                    message_already_in_transcript: false,
+                    ech_retry_configs: self.ech_retry_configs,
+                })
             })
-        } else {
-            Box::new(ExpectCertificate {
+        }
+        #[cfg(not(feature = "compressed-cert"))]
+        {
+            Ok(Box::new(ExpectCertificate {
                 config: self.config,
                 server_name: self.server_name,
                 randoms: self.randoms,
@@ -966,8 +1015,8 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
                 client_auth: Some(client_auth),
                 message_already_in_transcript: false,
                 ech_retry_configs: self.ech_retry_configs,
-            })
-        })
+            }))
+        }
     }
 
     fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
@@ -975,6 +1024,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
     }
 }
 
+#[cfg(feature = "compressed-cert")]
 struct ExpectCompressedCertificate {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
@@ -987,6 +1037,7 @@ struct ExpectCompressedCertificate {
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
 
+#[cfg(feature = "compressed-cert")]
 impl State<ClientConnectionData> for ExpectCompressedCertificate {
     fn handle<'m>(
         mut self: Box<Self>,
@@ -1250,6 +1301,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
     }
 }
 
+#[cfg(feature = "compressed-cert")]
 fn emit_compressed_certificate_tls13(
     flight: &mut HandshakeFlightTls13<'_>,
     certkey: &CertifiedKey,
@@ -1408,6 +1460,9 @@ impl State<ClientConnectionData> for ExpectFinished {
                     auth_context_tls13: auth_context,
                     compressor,
                 } => {
+                    // Without `compressed-cert` the client certificate is
+                    // always sent uncompressed.
+                    #[cfg(feature = "compressed-cert")]
                     if let Some(compressor) = compressor {
                         emit_compressed_certificate_tls13(
                             &mut flight,
@@ -1417,6 +1472,11 @@ impl State<ClientConnectionData> for ExpectFinished {
                             &st.config,
                         );
                     } else {
+                        emit_certificate_tls13(&mut flight, Some(&certkey), auth_context);
+                    }
+                    #[cfg(not(feature = "compressed-cert"))]
+                    {
+                        let _ = compressor;
                         emit_certificate_tls13(&mut flight, Some(&certkey), auth_context);
                     }
                     emit_certverify_tls13(&mut flight, signer.as_ref())?;

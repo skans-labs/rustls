@@ -15,11 +15,15 @@ exclude = ["src/testdata", "tests/**"]
 build = "build.rs"
 
 [features]
-default = ["aws_lc_rs", "ech", "extra-cipher-suite-values", "logging", "prefer-post-quantum", "std", "tls12"]
+default = ["aws_lc_rs", "compressed-cert", "ech", "extra-cipher-suite-values", "logging", "prefer-post-quantum", "std", "tls12"]
 
 aws-lc-rs = ["aws_lc_rs"] # Alias because Cargo features commonly use `-`
 aws_lc_rs = ["dep:aws-lc-rs", "webpki/aws-lc-rs", "aws-lc-rs/aws-lc-sys", "aws-lc-rs/prebuilt-nasm"]
 brotli = ["dep:brotli", "dep:brotli-decompressor", "std"]
+# Compressed certificates (RFC 8879). Off: neither side offers compression, sent
+# certificates are never compressed, and a received CompressedCertificate is
+# refused with the same `unexpected_message` alert as an unsolicited one.
+compressed-cert = []
 custom-provider = []
 # Client Encrypted Client Hello. Off: a configured ECH mode is never offered and its code is not linked.
 ech = []

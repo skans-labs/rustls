@@ -2555,6 +2555,7 @@ impl CompressedCertificatePayload<'_> {
         }
     }
 
+    #[cfg(any(feature = "compressed-cert", test))]
     pub(crate) fn as_borrowed(&self) -> CompressedCertificatePayload<'_> {
         CompressedCertificatePayload {
             alg: self.alg,

@@ -2793,11 +2793,7 @@ impl<'a> HandshakeMessagePayload<'a> {
             .map(|_| Self(payload))
     }
 
-    #[cfg(any(
-        feature = "client-resumption",
-        feature = "server-resumption",
-        test
-    ))]
+    #[cfg(any(feature = "client-resumption", test))]
     pub(crate) fn encoding_for_binder_signing(&self) -> Vec<u8> {
         let mut ret = self.get_encoding();
         let ret_len = ret

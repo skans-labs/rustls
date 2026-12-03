@@ -7,7 +7,7 @@ use core::ops::{Deref, DerefMut};
 #[cfg(feature = "std")]
 use std::io;
 
-use pki_types::{DnsName, UnixTime};
+use pki_types::DnsName;
 
 use super::hs;
 #[cfg(feature = "std")]
@@ -588,7 +588,13 @@ impl ServerConfig {
             .any(|cs| cs.usable_for_protocol(proto))
     }
 
-    pub(super) fn current_time(&self) -> Result<UnixTime, Error> {
+    #[cfg(any(
+        feature = "server-client-auth",
+        feature = "server-resumption",
+        feature = "tls12",
+        test
+    ))]
+    pub(super) fn current_time(&self) -> Result<pki_types::UnixTime, Error> {
         self.time_provider
             .current_time()
             .ok_or(Error::FailedToGetCurrentTime)

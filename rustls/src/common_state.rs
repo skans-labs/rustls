@@ -551,8 +551,13 @@ impl CommonState {
         }
     }
 
-    pub(crate) fn take_received_plaintext(&mut self, bytes: Payload<'_>) {
+    /// Application data arrived: key updates may be requested again.
+    pub(crate) fn received_app_data(&mut self) {
         self.temper_counters.received_app_data();
+    }
+
+    pub(crate) fn take_received_plaintext(&mut self, bytes: Payload<'_>) {
+        self.received_app_data();
         self.received_plaintext
             .append(bytes.into_vec());
     }

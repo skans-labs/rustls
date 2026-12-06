@@ -2819,11 +2819,7 @@ impl<'a> HandshakeMessagePayload<'a> {
         ret
     }
 
-    #[cfg(any(
-        feature = "client-resumption",
-        feature = "server-resumption",
-        test
-    ))]
+    #[cfg(any(feature = "client-resumption", feature = "server-resumption", test))]
     pub(crate) fn total_binder_length(&self) -> usize {
         match &self.0 {
             HandshakePayload::ClientHello(ch) => match &ch.preshared_key_offer {

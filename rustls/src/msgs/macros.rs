@@ -30,7 +30,7 @@ macro_rules! enum_builder {
                 ,
                 $(
                     $(#[$enum_metas_nd])*
-                    #[cfg(feature = "extra-cipher-suite-values")] 
+                    #[cfg(feature = "extra-cipher-suite-values")]
                     $enum_var_nd
                 ),*
             )?

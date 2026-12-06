@@ -75,10 +75,30 @@ mod tests {
             resumption_count: 1,
         });
         let hello = client_hello_sent_for_config(config).unwrap();
-        assert!(hello.extensions.ticket_request.is_none());
-        assert!(hello.extensions.preshared_key_modes.is_none());
-        assert!(hello.extensions.preshared_key_offer.is_none());
-        assert!(hello.extensions.session_ticket.is_none());
+        assert!(
+            hello
+                .extensions
+                .ticket_request
+                .is_none()
+        );
+        assert!(
+            hello
+                .extensions
+                .preshared_key_modes
+                .is_none()
+        );
+        assert!(
+            hello
+                .extensions
+                .preshared_key_offer
+                .is_none()
+        );
+        assert!(
+            hello
+                .extensions
+                .session_ticket
+                .is_none()
+        );
     }
 
     #[test]
@@ -214,7 +234,10 @@ mod tests {
         let alert = OutboundOpaqueMessage::read(&mut Reader::init(&alert))
             .unwrap()
             .into_plain_message();
-        let MessagePayload::Alert(alert) = Message::try_from(alert).unwrap().payload else {
+        let MessagePayload::Alert(alert) = Message::try_from(alert)
+            .unwrap()
+            .payload
+        else {
             panic!("expected an alert");
         };
         assert_eq!(alert.level, AlertLevel::Fatal);

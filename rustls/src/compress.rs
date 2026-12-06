@@ -44,9 +44,9 @@ use crate::enums::CertificateCompressionAlgorithm;
 use crate::msgs::base::{Payload, PayloadU24};
 #[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::codec::Codec;
-use crate::msgs::handshake::CompressedCertificatePayload;
 #[cfg(any(feature = "compressed-cert", test))]
 use crate::msgs::handshake::CertificatePayloadTls13;
+use crate::msgs::handshake::CompressedCertificatePayload;
 #[cfg(any(feature = "compressed-cert", feature = "std", test))]
 use crate::sync::Arc;
 

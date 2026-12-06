@@ -511,12 +511,14 @@ fn full_closure_server_to_client() {
             },
         );
 
-        let (_, discard) = read_traffic(client.process_tls_records(buf.filled()), |mut rt| {
-            assert_eq!(rt.peek_len(), NonZeroUsize::new(5));
-            let app_data = rt.next_record().unwrap().unwrap();
-            assert_eq!(app_data.payload, b"hello");
-        });
-        buf.discard(discard);
+        let (record_discard, discard) =
+            read_traffic(client.process_tls_records(buf.filled()), |mut rt| {
+                assert_eq!(rt.peek_len(), NonZeroUsize::new(5));
+                let app_data = rt.next_record().unwrap().unwrap();
+                assert_eq!(app_data.payload, b"hello");
+                app_data.discard
+            });
+        buf.discard(discard + record_discard);
 
         let discard = peer_closed(client.process_tls_records(buf.filled()));
         buf.discard(discard);
@@ -528,12 +530,14 @@ fn full_closure_server_to_client() {
             queue_close_notify(&mut wt, &mut buf);
         });
 
-        let (_, discard) = read_traffic(server.process_tls_records(buf.filled()), |mut rt| {
-            assert_eq!(rt.peek_len(), NonZeroUsize::new(7));
-            let app_data = rt.next_record().unwrap().unwrap();
-            assert_eq!(app_data.payload, b"goodbye");
-        });
-        buf.discard(discard);
+        let (record_discard, discard) =
+            read_traffic(server.process_tls_records(buf.filled()), |mut rt| {
+                assert_eq!(rt.peek_len(), NonZeroUsize::new(7));
+                let app_data = rt.next_record().unwrap().unwrap();
+                assert_eq!(app_data.payload, b"goodbye");
+                app_data.discard
+            });
+        buf.discard(discard + record_discard);
 
         let discard = peer_closed(server.process_tls_records(buf.filled()));
         buf.discard(discard);
@@ -698,8 +702,8 @@ fn refresh_traffic_keys_manually() {
             discard: actual_used,
             state: Ok(ConnectionState::ReadTraffic(mut rt)),
         } => {
-            assert_eq!(used, actual_used);
             let app_data = rt.next_record().unwrap().unwrap();
+            assert_eq!(used, actual_used + app_data.discard);
             assert_eq!(app_data.payload, b"hello");
         }
         st => {
@@ -725,8 +729,8 @@ fn refresh_traffic_keys_manually() {
             discard: actual_used,
             state: Ok(ConnectionState::ReadTraffic(mut rt)),
         } => {
-            assert_eq!(used, actual_used);
             let app_data = rt.next_record().unwrap().unwrap();
+            assert_eq!(used, actual_used + app_data.discard);
             assert_eq!(app_data.payload, b"world");
         }
         st => {
@@ -800,8 +804,8 @@ fn refresh_traffic_keys_automatically() {
                         discard: actual_used,
                         state: Ok(ConnectionState::ReadTraffic(mut rt)),
                     } => {
-                        assert_eq!(used, actual_used);
                         let record = rt.next_record().unwrap().unwrap();
+                        assert_eq!(used, actual_used + record.discard);
                         assert_eq!(record.payload, message.as_bytes());
                     }
                     st => {
@@ -862,8 +866,8 @@ fn tls12_connection_fails_after_key_reaches_confidentiality_limit() {
                         discard: actual_used,
                         state: Ok(ConnectionState::ReadTraffic(mut rt)),
                     } => {
-                        assert_eq!(used, actual_used);
                         let record = rt.next_record().unwrap().unwrap();
+                        assert_eq!(used, actual_used + record.discard);
                         assert_eq!(record.payload, message.as_bytes());
                     }
                     st => {
@@ -971,13 +975,13 @@ fn read_traffic_not_consumed_too_early() {
         encrypt(&mut wt, b"hello", &mut client_to_server_buf)
     });
 
-    // if we just peek, we are presented the same data again
+    // if we just peek, we are presented the same data again: the record is
+    // decrypted in place and stays in the buffer until it is read
     let (_, discard) = read_traffic(
         server.process_tls_records(client_to_server_buf.filled()),
         |rt| assert_eq!(rt.peek_len(), NonZeroUsize::new(5)),
     );
-    assert!(discard > 0);
-    client_to_server_buf.discard(discard);
+    assert_eq!(discard, 0);
 
     // ditto
     let (_, discard) = read_traffic(
@@ -986,19 +990,18 @@ fn read_traffic_not_consumed_too_early() {
     );
     assert_eq!(discard, 0);
 
-    // now consume
-    let (data, discard) = read_traffic(
+    // now consume: the record's bytes come with it
+    let ((data, record_discard), discard) = read_traffic(
         server.process_tls_records(client_to_server_buf.filled()),
         |mut rt| {
-            rt.next_record()
-                .unwrap()
-                .unwrap()
-                .payload
-                .to_vec()
+            let record = rt.next_record().unwrap().unwrap();
+            (record.payload.to_vec(), record.discard)
         },
     );
     assert_eq!(discard, 0);
+    assert!(record_discard > 0);
     assert_eq!(data, b"hello");
+    client_to_server_buf.discard(discard + record_discard);
 
     // server is now idle
     write_traffic(
@@ -1145,7 +1148,8 @@ fn advance_client(
     actions: Actions,
     transcript: &mut Vec<String>,
 ) -> State {
-    let UnbufferedStatus { discard, state } = conn.process_tls_records(buffers.incoming.filled());
+    let UnbufferedStatus { mut discard, state } =
+        conn.process_tls_records(buffers.incoming.filled());
     let state = state.unwrap();
 
     transcript.push(format!("{state:?}"));
@@ -1177,7 +1181,7 @@ fn advance_client(
             }
         }
 
-        state => handle_state(state, &mut buffers.outgoing, actions),
+        state => handle_state(state, &mut buffers.outgoing, actions, &mut discard),
     };
     buffers.incoming.discard(discard);
 
@@ -1190,7 +1194,8 @@ fn advance_server(
     actions: Actions,
     transcript: &mut Vec<String>,
 ) -> State {
-    let UnbufferedStatus { discard, state } = conn.process_tls_records(buffers.incoming.filled());
+    let UnbufferedStatus { mut discard, state } =
+        conn.process_tls_records(buffers.incoming.filled());
     let state = state.unwrap();
 
     transcript.push(format!("{state:?}"));
@@ -1212,7 +1217,7 @@ fn advance_server(
             State::ReceivedEarlyData { records }
         }
 
-        state => handle_state(state, &mut buffers.outgoing, actions),
+        state => handle_state(state, &mut buffers.outgoing, actions, &mut discard),
     };
     buffers.incoming.discard(discard);
 
@@ -1223,6 +1228,7 @@ fn handle_state<Data>(
     state: ConnectionState<'_, '_, Data>,
     outgoing: &mut Buffer,
     actions: Actions,
+    discard: &mut usize,
 ) -> State {
     match dbg!(state) {
         ConnectionState::EncodeTlsData(mut state) => {
@@ -1299,7 +1305,9 @@ fn handle_state<Data>(
             let mut peeked_len = state.peek_len();
 
             while let Some(res) = state.next_record() {
-                let payload = res.unwrap().payload.to_vec();
+                let record = res.unwrap();
+                *discard += record.discard;
+                let payload = record.payload.to_vec();
                 assert_eq!(NonZeroUsize::new(payload.len()), peeked_len);
                 records.push(payload);
                 peeked_len = state.peek_len();

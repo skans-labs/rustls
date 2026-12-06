@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
+use core::ops::Range;
 use core::{fmt, mem};
 #[cfg(feature = "std")]
 use std::error::Error as StdError;
@@ -9,6 +10,7 @@ use std::error::Error as StdError;
 use super::UnbufferedConnectionCommon;
 use crate::Error;
 use crate::client::ClientConnectionData;
+use crate::enums::ContentType;
 use crate::msgs::deframer::buffers::DeframerSliceBuffer;
 use crate::server::ServerConnectionData;
 
@@ -45,10 +47,21 @@ impl<Data> UnbufferedConnectionCommon<Data> {
         mut early_data_available: impl FnMut(&mut Self) -> bool,
         early_data_state: impl FnOnce(&'c mut Self, &'i mut [u8]) -> ConnectionState<'c, 'i, Data>,
     ) -> UnbufferedStatus<'c, 'i, Data> {
+        let base = incoming_tls.as_ptr() as usize;
         let mut buffer = DeframerSliceBuffer::new(incoming_tls);
         let mut buffer_progress = self.core.hs_deframer.progress();
 
         let (discard, state) = loop {
+            // A record decrypted in place on an earlier call and not yet
+            // read stays at the front of `incoming_tls` (its bytes were
+            // never part of a discard).
+            if self.in_place.is_some() {
+                break (
+                    buffer.pending_discard(),
+                    ReadTraffic::new(self, incoming_tls, 0).into(),
+                );
+            }
+
             if early_data_available(self) {
                 break (
                     buffer.pending_discard(),
@@ -64,7 +77,7 @@ impl<Data> UnbufferedConnectionCommon<Data> {
             {
                 break (
                     buffer.pending_discard(),
-                    ReadTraffic::new(self, incoming_tls).into(),
+                    ReadTraffic::new(self, incoming_tls, 0).into(),
                 );
             }
 
@@ -80,6 +93,7 @@ impl<Data> UnbufferedConnectionCommon<Data> {
                 );
             }
 
+            let front = buffer.pending_discard();
             let deframer_output = if self
                 .core
                 .common_state
@@ -103,6 +117,30 @@ impl<Data> UnbufferedConnectionCommon<Data> {
             };
 
             if let Some(msg) = deframer_output {
+                // Application data after the handshake is decrypted in place
+                // and read from `incoming_tls`, not copied to the heap. Its
+                // record bytes stay out of the status discard: `next_record`
+                // hands them over as `AppDataRecord::discard` once read.
+                if msg.typ == ContentType::ApplicationData
+                    && self
+                        .core
+                        .common_state
+                        .may_receive_application_data
+                {
+                    let start = msg.payload.as_ptr() as usize - base - front;
+                    self.in_place = Some(InPlaceRecord {
+                        payload: start..start + msg.payload.len(),
+                        len: buffer_progress.take_discard(),
+                    });
+                    self.core
+                        .common_state
+                        .received_app_data();
+                    break (
+                        buffer.pending_discard(),
+                        ReadTraffic::new(self, incoming_tls, front).into(),
+                    );
+                }
+
                 let mut state =
                     match mem::replace(&mut self.core.state, Err(Error::HandshakeNotComplete)) {
                         Ok(state) => state,
@@ -324,11 +362,20 @@ impl<Data> fmt::Debug for ConnectionState<'_, '_, Data> {
     }
 }
 
+/// An app-data record decrypted in place and not yet read: the payload's
+/// range and the record's length, both counted from the record's start.
+pub(crate) struct InPlaceRecord {
+    payload: Range<usize>,
+    len: usize,
+}
+
 /// Application data is available
 pub struct ReadTraffic<'c, 'i, Data> {
     conn: &'c mut UnbufferedConnectionCommon<Data>,
-    // for forwards compatibility; to support in-place decryption in the future
-    _incoming_tls: &'i mut [u8],
+    incoming_tls: &'i mut [u8],
+
+    // where a record decrypted in place starts in `incoming_tls`
+    front: usize,
 
     // owner of the latest chunk obtained in `next_record`, as borrowed by
     // `AppDataRecord`
@@ -336,17 +383,28 @@ pub struct ReadTraffic<'c, 'i, Data> {
 }
 
 impl<'c, 'i, Data> ReadTraffic<'c, 'i, Data> {
-    fn new(conn: &'c mut UnbufferedConnectionCommon<Data>, _incoming_tls: &'i mut [u8]) -> Self {
+    fn new(
+        conn: &'c mut UnbufferedConnectionCommon<Data>,
+        incoming_tls: &'i mut [u8],
+        front: usize,
+    ) -> Self {
         Self {
             conn,
-            _incoming_tls,
+            incoming_tls,
+            front,
             chunk: None,
         }
     }
 
     /// Decrypts and returns the next available app-data record
-    // TODO deprecate in favor of `Iterator` implementation, which requires in-place decryption
     pub fn next_record(&mut self) -> Option<Result<AppDataRecord<'_>, Error>> {
+        if let Some(record) = self.conn.in_place.take() {
+            let payload = self.front + record.payload.start..self.front + record.payload.end;
+            return Some(Ok(AppDataRecord {
+                discard: record.len,
+                payload: &self.incoming_tls[payload],
+            }));
+        }
         self.chunk = self
             .conn
             .core
@@ -365,6 +423,9 @@ impl<'c, 'i, Data> ReadTraffic<'c, 'i, Data> {
     ///
     /// Returns `None` if there are no more app-data records
     pub fn peek_len(&self) -> Option<NonZeroUsize> {
+        if let Some(record) = &self.conn.in_place {
+            return NonZeroUsize::new(record.payload.len());
+        }
         self.conn
             .core
             .common_state

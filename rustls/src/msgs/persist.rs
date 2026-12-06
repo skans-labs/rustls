@@ -1,11 +1,7 @@
 use alloc::vec::Vec;
-use core::fmt;
-#[cfg(any(
-    feature = "client-resumption",
-    feature = "tls12",
-    test
-))]
+#[cfg(any(feature = "client-resumption", feature = "tls12", test))]
 use core::cmp;
+use core::fmt;
 
 use pki_types::{DnsName, UnixTime};
 use zeroize::Zeroizing;
@@ -14,16 +10,16 @@ use crate::client::ResolvesClientCert;
 use crate::enums::{CipherSuite, ProtocolVersion};
 #[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::error::InvalidMessage;
-use crate::msgs::base::{PayloadU8, PayloadU16};
 #[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::msgs::base::MaybeEmpty;
+use crate::msgs::base::{PayloadU8, PayloadU16};
 #[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::msgs::codec::{Codec, Reader};
-#[cfg(feature = "tls12")]
-use crate::msgs::handshake::SessionId;
 use crate::msgs::handshake::CertificateChain;
 #[cfg(any(feature = "server-resumption", feature = "tls12", test))]
 use crate::msgs::handshake::ProtocolName;
+#[cfg(feature = "tls12")]
+use crate::msgs::handshake::SessionId;
 use crate::sync::{Arc, Weak};
 #[cfg(feature = "tls12")]
 use crate::tls12::Tls12CipherSuite;

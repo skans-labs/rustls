@@ -623,8 +623,9 @@ impl ExpectClientHello {
             supported_groups.push(supported);
         }
 
-        let first_supported_dhe_kxg: Option<&&'static dyn SupportedKxGroup> =
-            if selected_version == ProtocolVersion::TLSv1_2 {
+        let first_supported_dhe_kxg: Option<&&'static dyn SupportedKxGroup> = if selected_version
+            == ProtocolVersion::TLSv1_2
+        {
             // Without `tls12` no TLS 1.2 suite can be selected, so this branch
             // is unreachable; behave as if no DHE group matched.
             #[cfg(not(feature = "tls12"))]
@@ -639,9 +640,7 @@ impl ExpectClientHello {
                     .provider
                     .kx_groups
                     .iter()
-                    .find(|skxg| {
-                        skxg.name().key_exchange_algorithm() == KeyExchangeAlgorithm::DHE
-                    });
+                    .find(|skxg| skxg.name().key_exchange_algorithm() == KeyExchangeAlgorithm::DHE);
                 ffdhe_possible |= !ffdhe_offered && first_supported_dhe_kxg.is_some();
                 first_supported_dhe_kxg
             }

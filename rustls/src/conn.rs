@@ -853,6 +853,7 @@ pub struct UnbufferedConnectionCommon<Data> {
     pub(crate) core: ConnectionCore<Data>,
     wants_write: bool,
     emitted_peer_closed_state: bool,
+    in_place: Option<unbuffered::InPlaceRecord>,
 }
 
 impl<Data> From<ConnectionCore<Data>> for UnbufferedConnectionCommon<Data> {
@@ -861,6 +862,7 @@ impl<Data> From<ConnectionCore<Data>> for UnbufferedConnectionCommon<Data> {
             core,
             wants_write: false,
             emitted_peer_closed_state: false,
+            in_place: None,
         }
     }
 }

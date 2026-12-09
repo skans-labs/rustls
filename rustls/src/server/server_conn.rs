@@ -298,9 +298,10 @@ pub struct ServerConfig {
     /// Source of randomness and other crypto.
     pub(super) provider: Arc<CryptoProvider>,
 
-    /// Ignore the client's ciphersuite order. Instead,
-    /// choose the top ciphersuite in the server list
-    /// which is supported by the client.
+    /// Ignore the client's ciphersuite and key exchange group order. Instead,
+    /// choose the top ciphersuite and the top key exchange group in the server
+    /// lists which the client supports (Skans fork: a server that must prefer
+    /// ML-KEM-1024 whenever offered, CNSA 2.0).
     pub ignore_client_order: bool,
 
     /// The maximum size of plaintext input to be emitted in a single TLS record.

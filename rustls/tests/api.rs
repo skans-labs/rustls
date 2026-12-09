@@ -6384,6 +6384,37 @@ fn test_client_config_keyshare_mismatch() {
     assert!(do_handshake_until_error(&mut client, &mut server).is_err());
 }
 
+/// Skans fork: with `ignore_client_order` the server picks its own first
+/// key exchange group among those the client offers (CNSA 2.0 servers must
+/// prefer ML-KEM-1024 whenever offered), retrying for a share when needed.
+#[test]
+fn server_kx_order_wins_with_ignore_client_order() {
+    let provider = provider::default_provider();
+    let client_config = Arc::new(make_client_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![provider::kx_group::X25519, provider::kx_group::SECP384R1],
+        &provider,
+    ));
+    for (ignore, expected) in [(false, NamedGroup::X25519), (true, NamedGroup::secp384r1)] {
+        let mut server_config = make_server_config_with_kx_groups(
+            KeyType::Rsa2048,
+            vec![provider::kx_group::SECP384R1, provider::kx_group::X25519],
+            &provider,
+        );
+        server_config.ignore_client_order = ignore;
+        let (mut client, mut server) =
+            make_pair_for_arc_configs(&client_config, &Arc::new(server_config));
+        do_handshake(&mut client, &mut server);
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn exercise_all_key_exchange_methods() {
     for version in rustls::ALL_VERSIONS {

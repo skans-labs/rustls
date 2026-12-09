@@ -692,15 +692,36 @@ impl ExpectClientHello {
         .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
 
         // Finally, choose a key exchange group that is compatible with the selected cipher
-        // suite.
-        let maybe_skxg = supported_groups
-            .iter()
-            .find_map(|maybe_skxg| match maybe_skxg {
-                Some(skxg) => suite
-                    .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
-                    .then_some(*skxg),
-                None => None,
-            });
+        // suite: with `ignore_client_order`, the first group in the server's own order that
+        // the client offered (a HelloRetryRequest follows when it sent no share for it);
+        // otherwise the client's order.
+        let server_order = self
+            .config
+            .ignore_client_order
+            .then(|| {
+                self.config
+                    .provider
+                    .kx_groups
+                    .iter()
+                    .find(|skxg| {
+                        supported_groups
+                            .iter()
+                            .flatten()
+                            .any(|offered| offered.name() == skxg.name())
+                            && suite.usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
+                    })
+            })
+            .flatten();
+        let maybe_skxg = server_order.or_else(|| {
+            supported_groups
+                .iter()
+                .find_map(|maybe_skxg| match maybe_skxg {
+                    Some(skxg) => suite
+                        .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
+                        .then_some(*skxg),
+                    None => None,
+                })
+        });
 
         if selected_version == ProtocolVersion::TLSv1_3 {
             // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`

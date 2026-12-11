@@ -872,6 +872,9 @@ impl State<ClientConnectionData> for ExpectServerHello {
         // handshake_traffic_secret.
         match suite {
             SupportedCipherSuite::Tls13(suite) => {
+                // TLS 1.3 client authentication signs the transcript hash, never the
+                // raw transcript, so the buffer kept for TLS 1.2 is dropped here.
+                transcript.abandon_client_auth();
                 tls13::handle_server_hello(
                     cx,
                     server_hello,
